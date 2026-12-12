@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>Mock Keep Input</title></head>
+<body>
+<div id="chat">
+  <div class="message assistant markdown-body" data-role="assistant">モックの最初の応答です。</div>
+</div>
+<div id="composer">
+  <textarea id="input" placeholder="メッセージを入力"></textarea>
+  <button id="send" aria-label="送信" type="submit">送信</button>
+</div>
+<script>
+window.__lastSent = null;
+// 送信しても入力欄をクリアしないモック（send-not-confirmed の負例検証用）。
+// 実アプリの正規モックは swift 側（MockChatHTML）が持つ。これは Omarchy 側テスト専用。
+document.getElementById('send').addEventListener('click', function() {
+  var t = document.getElementById('input');
+  if (!t.value) return;
+  window.__lastSent = t.value;
+});
+</script>
+</body>
+</html>

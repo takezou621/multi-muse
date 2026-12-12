@@ -1,0 +1,71 @@
+{
+ "generator": "omarchy/tools/extract_js.py",
+ "note": "GENERATED FILES — regenerate with tools/extract_js.py after editing Swift sources.",
+ "files": {
+  "probe.js": {
+   "source": "Sources/MultiMuseCore/PaneStateProbe.swift",
+   "symbol": "PaneStateProbe.jsSource",
+   "sha256": "2d886bad6d2d6012846b06ddd72e4a9c890402aa3fa28a0748af3985600dcc4f"
+  },
+  "inject.js": {
+   "source": "Sources/MultiMuseCore/ChatInjector.swift",
+   "symbol": "ChatInjector.js(text:)",
+   "sha256": "50eb793c1d0198c7262af28989cabd42e05920ba8d3abecdc8193dbb896fe40e"
+  },
+  "confirm_cleared.js": {
+   "source": "Sources/MultiMuseCore/ChatInjector.swift",
+   "symbol": "ChatInjector.confirmClearedJS",
+   "sha256": "57b6bf624e6aab0f245537800b03e67b2e9eadadf89249e7deb5a5708f3ad739"
+  },
+  "extract.js": {
+   "source": "Sources/MultiMuseCore/ResponseExtractor.swift",
+   "symbol": "ResponseExtractor.jsSource",
+   "sha256": "273863152f9e12b34937f46f1b077252caa838e807660f4cb836401fcef5b5af"
+  },
+  "fixtures/standard.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.standard",
+   "sha256": "b1b870feab9569e6e3f623a89732928e64c38062b63d6cbd1284c9d61b7b041a"
+  },
+  "fixtures/login_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.loginVariant",
+   "sha256": "1c650f65470d09b04f975dca93164cf116fc9d42f25f25721f7feb92ba71b14d"
+  },
+  "fixtures/priority_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.priorityVariant",
+   "sha256": "ee0a3848f1ab9fe9920c3aad22fd87b5c81834535494c60422f863e4f53e8e3d"
+  },
+  "fixtures/wrapper_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.wrapperVariant",
+   "sha256": "dde91bd55a07fcfb7e99b5a59822ec4bcdd5d443c89aa4bc00aec55b0e4bf0e4"
+  },
+  "fixtures/nested_label_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.nestedLabelVariant",
+   "sha256": "f630af621fd4f95f0ae636f5cdd732603725998ded568807c0b57874673f9237"
+  },
+  "fixtures/latest_message_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.latestMessageVariant",
+   "sha256": "0ace7264a6adacccffe6fc4104190756cf056b8d6504819a887bd048b4a3fdab"
+  },
+  "fixtures/state_trap_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.stateTrapVariant",
+   "sha256": "3ebdb83049d50c4de5d6993cdc228b69bd526943db34df4180c59a083cc65b85"
+  },
+  "fixtures/state_approval_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.stateApprovalVariant",
+   "sha256": "10a86a6dce71729c1f43daccfca39874d8f2f155acefaed30b7ad02a61ab996c"
+  },
+  "fixtures/state_generating_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.stateGeneratingVariant",
+   "sha256": "1d72a312977b63766be22ab2af680438e6b408d091a75f9edc38178bc30c9656"
+  }
+ }
+}

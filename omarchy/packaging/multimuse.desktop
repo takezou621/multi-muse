@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MultiMuse
+Name[ja]=マルチミューズ
+Comment=muse.ai x4 panes with local-only coordination (Omarchy/Linux)
+Comment[ja]=muse.ai を 4 ペインで。一斉送信・履歴・転送などローカル完結の連携
+Exec=multimuse
+Icon=applications-internet
+Terminal=false
+Categories=Network;WebBrowser;
+StartupWMClass=com.multimuse.app
+X-KDE-StartupNotify=true

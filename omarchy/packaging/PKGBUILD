@@ -1,0 +1,35 @@
+# Maintainer: multi-muse
+# ローカルビルド: リポジトリの omarchy/packaging/ で `makepkg` を実行する。
+# ソースは tarball を取らず、この PKGBUILD の 1 つ上（= omarchy/）を直接参照する。
+pkgname=multimuse
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="muse.ai を 4 アカウント同時に使うための 2x2 ペインブラウザ（ローカル完結の連携機能つき・Omarchy/Linux 版）"
+arch=(any)
+url="https://example.invalid/multi-muse"
+license=('MIT')
+depends=(python python-gobject gtk3 webkit2gtk-4.1 libnotify)
+optdepends=('wl-clipboard: Wayland クリップボードフォールバック'
+            'xdg-user-dirs: XDG DOWNLOAD の解決'
+            'xdg-desktop-portal-gtk: ファイル選択ダイアログのポータル化'
+            'gst-plugin-pipewire: マイク・カメラ（Web Speech API は未検証）')
+source=()
+sha256sums=()
+
+_omarchy="$startdir/.."
+_share=/usr/share/multimuse
+
+package() {
+  install -Dm644 "$_omarchy/README.md" -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -dm755 "$pkgdir$_share"
+  # パッケージ本体（js/ の生成物・fixtures を含む）を 1 回だけコピーする
+  cp -a "$_omarchy/multimuse" "$pkgdir$_share/"
+  find "$pkgdir$_share" -name '__pycache__' -type d -prune -exec rm -rf {} +
+  # ランチャーにインストール先を埋め込む（/usr/bin/.. には multimuse/ がないため）
+  install -dm755 "$pkgdir/usr/bin"
+  sed "s|@MULTIMUSE_INSTALLED_HOME@|$_share|" "$_omarchy/bin/multimuse" \
+    > "$pkgdir/usr/bin/multimuse"
+  chmod 755 "$pkgdir/usr/bin/multimuse"
+  install -Dm644 "$_omarchy/packaging/multimuse.desktop" \
+    "$pkgdir/usr/share/applications/multimuse.desktop"
+}
