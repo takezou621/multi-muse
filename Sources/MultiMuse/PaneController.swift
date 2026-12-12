@@ -220,13 +220,9 @@ final class PaneController: NSObject {
 
     /// 注入先のページ状態。WKWebView.url は読み込み方式によっては baseURL を反映
     /// しないことがあるため、その場合はページ側の location で確認する。
-    private enum MusePageState { case muse, notMuse, unknown }
-
-    private func musePageState() async -> MusePageState {
+    private func musePageState() async -> MusePageCheck {
         if isMuseHost(webView.url?.host) { return .muse }
-        guard let href = await evaluateToString("location.href"),
-              let url = URL(string: href) else { return .unknown }
-        return isMuseHost(url.host) ? .muse : .notMuse
+        return classifyMusePage(href: await evaluateToString("location.href"))
     }
 
     /// 直近のアシスタント応答を取り出す（決して推測で埋めない）。

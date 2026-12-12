@@ -94,7 +94,7 @@ struct TaskEntryColumn: View {
     private var statusText: String {
         switch entry.status {
         case .pending: return "待ち"
-        case .done: return "完了"
+        case .done: return entry.viaFallback == true ? "完了（推定）" : "完了"
         case .failed: return "失敗"
         case .timeout: return "タイムアウト"
         }

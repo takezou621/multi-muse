@@ -207,7 +207,7 @@ final class CoordinationController {
         }
     }
 
-    /// タスク追跡の送信直後に短い生成も観測できるよう、1 秒間隔で数回プローブする。
+    /// タスク追跡の送信直後に短い生成も観測できるよう、短い間隔で数回プローブする。
     /// 生成の観測は pollingCanComplete の完了条件に必要（idle + baseline 差分だけでは
     /// 完了にしない）なので、通常の 3 秒プローブで見逃す短い生成をここで拾う。
     private func probeRapidly(pane: PaneController, attempts: Int, interval: TimeInterval) async {
@@ -279,13 +279,14 @@ final class CoordinationController {
         var failures: [PaneID] = []
         for id in targetList {
             let pane = appState.panes[id.index]
+            // タスク追跡対象は送信と並行して 0.5 秒間隔でプローブする。送信確認の待ち
+            // （約 0.7 秒）の後から始めると、3 秒プローブと合わせても開始と終了が飛ぶ
+            // 短い生成を観測できず、完了判定（pollingCanComplete）が開かないため。
+            // 取りこぼした場合は processPendingTasks のフォールバックが拾う。
+            let rapidProbe: Task<Void, Never>? = taskRecord == nil ? nil
+                : Task { await self.probeRapidly(pane: pane, attempts: 12, interval: 0.5) }
             let result = await sendToPane(pane, text: text)
-            // タスク追跡対象の送信成功直後は 1 秒間隔で数回プローブする。
-            // 3 秒間隔の通常プローブでは開始と終了が飛ぶ短い生成があり、そのままでは
-            // 生成観測が得られず完了判定（pollingCanComplete）が永遠に開かないため。
-            if taskRecord != nil, result.ok {
-                Task { await self.probeRapidly(pane: pane, attempts: 5, interval: 1) }
-            }
+            if !result.ok { rapidProbe?.cancel() }
             outcomes.append(PaneSendOutcome(pane: id, ok: result.ok,
                                             detail: result.failureReasonJP ?? result.methodLabel))
             if !result.ok {
@@ -505,14 +506,24 @@ final class CoordinationController {
                 let pane = appState.panes[entry.pane.index]
                 // 完了には「送信以降に生成を観測 + idle が一定秒継続」まで要求する
                 // （idle + baseline 差分だけでは誤完了する。TaskTracker を参照）。
-                guard TaskTracker.pollingCanComplete(state: pane.state,
-                                                     lastGeneratingAt: pane.lastGeneratingAt,
-                                                     idleSince: pane.idleSince,
-                                                     sentAt: record.sentAt,
-                                                     now: now) else { continue }
-                let extraction = await pane.extractLatestResponse()
-                guard extraction.ok, let text = extraction.text, !text.isEmpty, text != baseline else { continue }
-                markTaskAnswer(record: record, pane: pane, text: text)
+                if TaskTracker.pollingCanComplete(state: pane.state,
+                                                  lastGeneratingAt: pane.lastGeneratingAt,
+                                                  idleSince: pane.idleSince,
+                                                  sentAt: record.sentAt,
+                                                  now: now) {
+                    let extraction = await pane.extractLatestResponse()
+                    guard extraction.ok, let text = extraction.text, !text.isEmpty, text != baseline else { continue }
+                    markTaskAnswer(record: record, pane: pane, text: text)
+                } else if TaskTracker.fallbackTimingSatisfied(state: pane.state, idleSince: pane.idleSince,
+                                                              sentAt: record.sentAt, now: now) {
+                    // 生成を観測できなかった短い生成のフォールバック。より長い idle 持続と
+                    // 送信文そのもの（ユーザー発言）でないことを要求する。
+                    let extraction = await pane.extractLatestResponse()
+                    guard extraction.ok, let text = extraction.text,
+                          TaskTracker.fallbackAnswerAcceptable(extracted: text, baseline: baseline,
+                                                               sentText: record.text) else { continue }
+                    markTaskAnswer(record: record, pane: pane, text: text, viaFallback: true)
+                }
             }
         }
     }
@@ -520,11 +531,13 @@ final class CoordinationController {
     /// 抽出に成功した回答でエントリを done に確定する。
     /// 抽出失敗（ok:false）は一時的なことが多いので呼び出し側で pending のままにし、
     /// ここでは成功のみを確定する（processPendingTasks と同じ扱い）。
-    private func markTaskAnswer(record: TaskRecord, pane: PaneController, text: String) {
+    private func markTaskAnswer(record: TaskRecord, pane: PaneController, text: String,
+                                viaFallback: Bool = false) {
         var applied = false
         tasks.update(id: record.id) { rec in
             applied = TaskTracker.update(record: &rec, pane: pane.config.id,
-                                         status: .done, answer: text, at: Date())
+                                         status: .done, answer: text, at: Date(),
+                                         viaFallback: viaFallback)
         }
         // 適用されたときだけ履歴に書く（競合で先に完了済みなら二重記録しない）
         guard applied else { return }

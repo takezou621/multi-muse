@@ -40,4 +40,14 @@ final class LinkPolicyTests: XCTestCase {
         XCTAssertTrue(isAuthHost("accounts.google.com"))
         XCTAssertFalse(isAuthHost("evil.com"))
     }
+
+    /// 遷移途中の about:blank やホストのない URL は恒久拒否ではなく判定不能（再試行対象）。
+    func testClassifyMusePage() {
+        XCTAssertEqual(classifyMusePage(href: "https://muse.ai/chat"), .muse)
+        XCTAssertEqual(classifyMusePage(href: "https://accounts.google.com/o/oauth2"), .notMuse)
+        XCTAssertEqual(classifyMusePage(href: "about:blank"), .unknown)
+        XCTAssertEqual(classifyMusePage(href: "ABOUT:blank"), .unknown)
+        XCTAssertEqual(classifyMusePage(href: ""), .unknown)
+        XCTAssertEqual(classifyMusePage(href: nil), .unknown)
+    }
 }

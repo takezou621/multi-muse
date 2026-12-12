@@ -22,6 +22,22 @@ public func isMuseHost(_ host: String?) -> Bool {
     return host == "muse.ai" || host.hasSuffix(".muse.ai")
 }
 
+/// 注入先ページが muse.ai かの判定。
+public enum MusePageCheck: Equatable, Sendable {
+    case muse
+    case notMuse
+    /// 遷移中（about:blank・ホストなし・URL 取得不能）で判定できない。再試行対象。
+    case unknown
+}
+
+/// ページの location.href から注入先を判定する。about: やホストのない URL は
+/// 遷移途中の一時状態であり得るため、恒久拒否（notMuse）ではなく unknown にする。
+public func classifyMusePage(href: String?) -> MusePageCheck {
+    guard let href, let url = URL(string: href), url.scheme?.lowercased() != "about",
+          let host = url.host, !host.isEmpty else { return .unknown }
+    return isMuseHost(host) ? .muse : .notMuse
+}
+
 public func isAuthHost(_ host: String?) -> Bool {
     guard let host = host?.lowercased() else { return false }
     if authHostAllowlist.contains(host) { return true }

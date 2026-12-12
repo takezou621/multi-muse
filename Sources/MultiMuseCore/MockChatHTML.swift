@@ -105,7 +105,45 @@ public enum MockChatHTML {
     </html>
     """
 
-    /// 状態プローブ誤検知トラップ: stop を含む無関係ラベル、承認風でないダイアログ
+    /// 抽出の同居ラベル検証用: アシスタント名ラベル（class*=assistant）と本文
+    /// （.markdown-body）が同じメッセージ内にある。ラベルではなく本文を返すこと。
+    public static let nestedLabelVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Nested Label</title></head>
+    <body>
+    <div id="chat">
+      <div class="assistant-message"><span class="assistant-name">Muse</span><div class="markdown-body">NESTED_TEST: 本文です。</div></div>
+    </div>
+    <div id="composer">
+      <textarea id="input"></textarea>
+      <button aria-label="送信">送信</button>
+    </div>
+    </body>
+    </html>
+    """
+
+    /// 抽出の最新優先検証用: 古いメッセージは高優先度セレクタ（data-role）、新しい
+    /// メッセージは低めの優先度（class*=assistant + .markdown-body）。最新を返すこと。
+    public static let latestMessageVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Latest</title></head>
+    <body>
+    <div id="chat">
+      <div data-role="assistant">LATEST_TEST: 古い応答。</div>
+      <div class="user-message">ユーザーの質問。</div>
+      <div class="assistant-message"><span class="assistant-name">Muse</span><div class="markdown-body">LATEST_TEST: 新しい応答。</div></div>
+    </div>
+    <div id="composer">
+      <textarea id="input"></textarea>
+      <button aria-label="送信">送信</button>
+    </div>
+    </body>
+    </html>
+    """
+
+    /// 状態プローブ誤検知トラップ:stop を含む無関係ラベル、承認風でないダイアログ
     /// ボタン、非可視の thinking 標識のいずれも状態判定に影響しないこと（idle になる）。
     public static let stateTrapVariant: String = """
     <!doctype html>

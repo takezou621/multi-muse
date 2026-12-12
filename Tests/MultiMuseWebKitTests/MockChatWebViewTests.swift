@@ -170,26 +170,38 @@ final class MockChatWebViewTests: XCTestCase {
     /// 緩い高優先度セレクタがスレッドラッパーに一致しても、内側の具体的な応答が
     /// 優先される（祖先のラッパーは包含フィルタで落とす）。
     func testExtractorDropsWrapperAncestors() async throws {
+        let got = try await extractFromMock(MockChatHTML.wrapperVariant)
+        XCTAssertEqual(got, "WRAPPER_TEST: 応答本文。",
+                       "ラッパー（タイムスタンプ込み）ではなく内側の応答本文を返す")
+    }
+
+    /// 同じメッセージ内の名前ラベル（同じ緩いセレクタに一致）ではなく本文を返す（N1）。
+    func testExtractorPrefersBodyOverNestedLabel() async throws {
+        let got = try await extractFromMock(MockChatHTML.nestedLabelVariant)
+        XCTAssertEqual(got, "NESTED_TEST: 本文です。", "アシスタント名ラベル \"Muse\" ではなく本文を返す")
+    }
+
+    /// 古いメッセージの高優先度要素より、最新メッセージの応答を返す（N1）。
+    func testExtractorPrefersLatestMessageOverOlderHighPriority() async throws {
+        let got = try await extractFromMock(MockChatHTML.latestMessageVariant)
+        XCTAssertEqual(got, "LATEST_TEST: 新しい応答。", "古い data-role 応答ではなく最新メッセージの本文を返す")
+    }
+
+    /// モックを読み、抽出が成功するまでポーリングしてテキスト（失敗時は "reason:<理由>"）を返す。
+    private func extractFromMock(_ html: String, timeout: TimeInterval = 8) async throws -> String? {
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
-        webView.loadHTMLString(MockChatHTML.wrapperVariant, baseURL: nil)
-        var text: String?
-        var reason: String?
-        let deadline = Date().addingTimeInterval(8)
-        while Date() < deadline, text == nil {
+        webView.loadHTMLString(html, baseURL: nil)
+        var last: String?
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
             if let raw = try await webView.evaluateJavaScript(ResponseExtractor.jsSource) as? String {
                 let r = ResponseExtractor.parse(raw)
-                if r.ok {
-                    text = r.text
-                } else {
-                    reason = r.reason
-                }
+                if r.ok { return r.text }
+                last = "reason:\(r.reason ?? "nil")"
             }
-            if text == nil {
-                try await Task.sleep(nanoseconds: 250_000_000)
-            }
+            try await Task.sleep(nanoseconds: 250_000_000)
         }
-        XCTAssertEqual(text, "WRAPPER_TEST: 応答本文。",
-                       "ラッパー（タイムスタンプ込み）ではなく内側の応答本文を返す: got \(text ?? reason ?? "nil")")
+        return last
     }
 
     // MARK: - WKDownload 実ダウンロード（H1）

@@ -14,14 +14,18 @@ public struct TaskEntry: Codable, Equatable, Sendable {
     public var finishedAt: Date?
     /// 送信前に記録した直近応答。これと抽出結果が変化したときだけ「新しい回答」として完了扱いにする。
     public var baseline: String?
+    /// 生成を観測できずフォールバック判定で完了にした場合 true（推定完了）。
+    /// 旧データとの互換のため Optional（nil = 通常完了）。
+    public var viaFallback: Bool?
 
     public init(pane: PaneID, status: PaneTaskStatus, answer: String? = nil,
-                finishedAt: Date? = nil, baseline: String? = nil) {
+                finishedAt: Date? = nil, baseline: String? = nil, viaFallback: Bool? = nil) {
         self.pane = pane
         self.status = status
         self.answer = answer
         self.finishedAt = finishedAt
         self.baseline = baseline
+        self.viaFallback = viaFallback
     }
 }
 
@@ -76,8 +80,9 @@ public enum TaskTracker {
     /// （生成が起きていない純粋な抽出ドリフトを誤完了させるため）。
     /// 「送信（sentAt）以降に generating を観測し、かつ idle が一定秒続いている」
     /// ことを要求する。idleSince はプローブが idle を観測し始めた時刻。
-    /// 短い生成の観測取りこぼしは送信直後の連続プローブ（アプリ側 probeRapidly）
-    /// で埋める。
+    /// 短い生成の観測取りこぼしは送信と並行する連続プローブ（アプリ側 probeRapidly）
+    /// で埋め、それでも漏れた場合は fallbackTimingSatisfied / fallbackAnswerAcceptable
+    /// のフォールバックで拾う。
     public static func pollingCanComplete(state: PaneState, lastGeneratingAt: Date?, idleSince: Date?,
                                           sentAt: Date, now: Date,
                                           minimumIdleSeconds: TimeInterval = TaskTracker.completionMinimumIdleSeconds) -> Bool {
@@ -87,16 +92,63 @@ public enum TaskTracker {
         return true
     }
 
+    /// 生成を観測できなかった場合のフォールバック完了に必要な idle 持続秒数。
+    public static let fallbackMinimumIdleSeconds: TimeInterval = 10
+    /// フォールバック完了に必要な送信からの経過秒数。
+    public static let fallbackMinimumSinceSendSeconds: TimeInterval = 15
+
+    /// 生成の観測を取りこぼした短い生成向けのフォールバック（時間条件）。
+    /// 送信から一定秒が経ち、かつ送信以降の idle が一定秒続いていることを要求する。
+    /// idle の起点は送信時刻より前に遡らせない（送信前から続く idle では満たさない）。
+    public static func fallbackTimingSatisfied(state: PaneState, idleSince: Date?, sentAt: Date, now: Date,
+                                               minimumIdleSeconds: TimeInterval = TaskTracker.fallbackMinimumIdleSeconds,
+                                               minimumSinceSendSeconds: TimeInterval = TaskTracker.fallbackMinimumSinceSendSeconds) -> Bool {
+        guard state == .idle, let since = idleSince,
+              now.timeIntervalSince(sentAt) >= minimumSinceSendSeconds else { return false }
+        return now.timeIntervalSince(max(since, sentAt)) >= minimumIdleSeconds
+    }
+
+    /// フォールバック完了で採用してよい抽出結果か。基準応答から変化していることに加え、
+    /// 抽出が自分の送信文そのもの（ユーザー発言の誤抽出、H2）でないことを要求する:
+    /// 送信文と一致・送信文の一部・送信文を除くと何も残らない、のいずれも不可。
+    /// 送信文を含む抽出結果で、送信文を除いた残りがこの文字数（空白除去後）以下なら
+    /// 「ラベル付きエコー」（"You 要約して" / "あなた: 要約して" 等）とみなして採用しない。
+    public static let fallbackEchoResidualMaxLength = 20
+
+    /// フォールバック完了で採用してよい抽出結果か。基準応答から変化していることに加え、
+    /// 抽出が自分の送信文のエコー（ユーザー発言の誤抽出、H1/H2）でないことを要求する。
+    /// 比較は空白・改行をすべて除いた形で行う（描画による改行・空白の変形を吸収）:
+    /// 送信文の一部である、または送信文を含み残りが短い（ラベル程度）なら不可。
+    /// 生成を観測できなかった場合だけの経路なので、短い質問への短い回答が送信文を
+    /// 含むケースは取りこぼし得る（通常経路かタイムアウトに委ねる）。
+    public static func fallbackAnswerAcceptable(extracted: String?, baseline: String?, sentText: String) -> Bool {
+        guard let extracted, let baseline else { return false }
+        let answer = ResponseExtractor.normalize(extracted)
+        guard !answer.isEmpty, answer != ResponseExtractor.normalize(baseline) else { return false }
+        let compactAnswer = removingWhitespace(answer)
+        let compactSent = removingWhitespace(sentText)
+        guard !compactSent.isEmpty else { return true }
+        if compactSent.contains(compactAnswer) { return false }
+        guard compactAnswer.contains(compactSent) else { return true }
+        let residual = compactAnswer.replacingOccurrences(of: compactSent, with: "")
+        return residual.count > fallbackEchoResidualMaxLength
+    }
+
+    private static func removingWhitespace(_ s: String) -> String {
+        String(s.filter { !$0.isWhitespace })
+    }
+
     /// 1 エントリの状態を更新する（pending 以外への二重更新は無視）。
     /// 実際に更新が適用されたかを返す（履歴の二重記録防止に使う）。
     @discardableResult
     public static func update(record: inout TaskRecord, pane: PaneID, status: PaneTaskStatus,
-                              answer: String?, at: Date) -> Bool {
+                              answer: String?, at: Date, viaFallback: Bool = false) -> Bool {
         guard let i = record.entries.firstIndex(where: { $0.pane == pane }) else { return false }
         guard record.entries[i].status == .pending else { return false }
         record.entries[i].status = status
         record.entries[i].answer = answer
         record.entries[i].finishedAt = at
+        record.entries[i].viaFallback = viaFallback ? true : nil
         return true
     }
 

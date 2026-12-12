@@ -69,11 +69,13 @@ public enum ResponseExtractor {
     }()
 
     /// ペインの WebView に対して evaluateJavaScript するスクリプト。
-    /// 全セレクタ候補の一致を集め、要素間の包含で祖先（ラッパー）を落とした上で、
-    /// セレクタ優先度（インデックスが小さいほど高優先度）が最も高い一致群を採用し、
-    /// その中で文書順の最後（実質、最新の応答）を使う。
-    /// 文書順で全体から最後を取ると低優先度の後続要素が高優先度の応答を上書きし、
-    /// 優先度だけを先に解決するとラッパーが内側の応答を抱え込むため、この順序にする。
+    /// 1. 一致をアシスタント固有セレクタ（強）と汎用セレクタ（弱）の階層に分け、
+    ///    強が使えなければ弱に落ちる（後方の汎用一致が応答を上書きしないため）。
+    /// 2. 階層内で最外の一致（= メッセージ単位）を文書順の最後から見て、最新の
+    ///    メッセージをスコープにする（古いメッセージの高優先度要素が勝たないため）。
+    /// 3. スコープ内に本文セレクタ（.markdown-body / .prose）があればその最後を採る
+    ///    （名前ラベル等の同居要素やタイムスタンプ込みのラッパーを避けるため）。
+    ///    なければ祖先を落としたうえでセレクタ優先度で解決する。
     /// 判定できない場合は ok:false を返す（決して推測で埋めない）。
     public static let jsSource: String = #"""
     (() => {
@@ -89,11 +91,35 @@ public enum ResponseExtractor {
         const s = getComputedStyle(el);
         return s.visibility !== 'hidden' && s.display !== 'none';
       };
-      const pick = (cands) => {
-        cands = cands.filter((a) => !cands.some((b) => b !== a && a.contains(b)));
-        for (let i = cands.length - 1; i >= 0; i--) {
-          const t = (cands[i].innerText || cands[i].textContent || '').trim();
-          if (t.length > 0) return cands[i];
+      const textOf = (el) => (el.innerText || el.textContent || '').trim();
+      const lastWithText = (els) => {
+        for (let i = els.length - 1; i >= 0; i--) {
+          if (textOf(els[i]).length > 0) return els[i];
+        }
+        return null;
+      };
+      const innermost = (ms) => ms.filter((a) => !ms.some((b) => b !== a && a.el.contains(b.el)));
+      const outermost = (ms) => ms.filter((a) => !ms.some((b) => b !== a && b.el.contains(a.el)));
+      const STRONG = 6; // sels[0..5] はアシスタント固有、以降は汎用
+      const BODY_SEL = '.markdown-body, .prose';
+      const isBody = (el) => { try { return el.matches(BODY_SEL); } catch (e) { return false; } };
+      const resolveInScope = (scope, tier) => {
+        const inside = tier.filter((m) => scope.contains(m.el));
+        const body = lastWithText(outermost(inside.filter((m) => isBody(m.el))).map((m) => m.el));
+        if (body) return body;
+        const inner = innermost(inside);
+        const prios = Array.from(new Set(inner.map((m) => m.prio))).sort((x, y) => x - y);
+        for (const prio of prios) {
+          const t = lastWithText(inner.filter((m) => m.prio === prio).map((m) => m.el));
+          if (t) return t;
+        }
+        return null;
+      };
+      const resolveTier = (tier) => {
+        const units = outermost(tier);
+        for (let i = units.length - 1; i >= 0; i--) {
+          const t = resolveInScope(units[i].el, tier);
+          if (t) return t;
         }
         return null;
       };
@@ -103,8 +129,6 @@ public enum ResponseExtractor {
       const NON_RESPONSE_RE = /^(button|a|input|select|textarea|option|label|img|svg|video|audio|iframe|nav|header|footer)$/i;
       const seen = new Set();
       let hadCandidates = false;
-      // まず全セレクタの一致を集め、要素間の包含で祖先を落としてから（スレッド
-      // ラッパーが応答本文を丸ごと抱え込むのを防ぐ）、優先度を解決する。
       const matches = [];
       sels.forEach((s, prio) => {
         for (const el of Array.from(document.querySelectorAll(s))) {
@@ -117,15 +141,15 @@ public enum ResponseExtractor {
         }
       });
       hadCandidates = matches.length > 0;
-      const innermost = matches.filter((a) => !matches.some((b) => b !== a && a.el.contains(b.el)));
-      const prios = Array.from(new Set(innermost.map((m) => m.prio))).sort((x, y) => x - y);
-      for (const prio of prios) {
-        const target = pick(innermost.filter((m) => m.prio === prio).map((m) => m.el));
+      // 文書順に並べる（セレクタごとの収集順は文書順ではない）。
+      matches.sort((a, b) => (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+      const tiers = [matches.filter((m) => m.prio < STRONG), matches.filter((m) => m.prio >= STRONG)];
+      for (const tier of tiers) {
+        const target = resolveTier(tier);
         if (target) {
-          const text = (target.innerText || target.textContent || '').trim();
           let desc = '';
           try { desc = target.getAttribute('data-role') || target.className || target.tagName.toLowerCase(); } catch (e) { desc = target.tagName.toLowerCase(); }
-          return JSON.stringify({ ok: true, text: text, selector: String(desc).slice(0, 80) });
+          return JSON.stringify({ ok: true, text: textOf(target), selector: String(desc).slice(0, 80) });
         }
       }
       return JSON.stringify({ ok: false, reason: hadCandidates ? 'empty-text' : 'no-candidate' });
