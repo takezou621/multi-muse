@@ -8,6 +8,8 @@
 	<string>multi-muse</string>
 	<key>CFBundleExecutable</key>
 	<string>MultiMuse</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.multimuse.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

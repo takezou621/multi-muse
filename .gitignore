@@ -1,6 +1,7 @@
 .build/
 build/
 dist/
+*.dmg
 *.xcodeproj
 *.xcworkspace
 .DS_Store

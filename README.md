@@ -26,6 +26,36 @@ open build/MultiMuse.app    # 必ず .app バンドル経由で起動（swift ru
 - 一括検証: `scripts/verify.sh`（swift build + swift test + .app 組み立て + スナップショット +
   データストア分離テスト + JS モックテスト）
 
+## インストール（DMG）
+
+```bash
+scripts/make-dmg.sh         # リリースビルド + .app + ad-hoc 署名 → DMG 化
+```
+
+`dist/multi-muse-<version>.dmg` が生成されます（バージョンは `Support/Info.plist` の
+`CFBundleShortVersionString` から取得）。作成後に `hdiutil verify` で整合性を確認し、
+パス・サイズ・SHA256 を出力します。`SIGN_IDENTITY=自分の証明書名 scripts/make-dmg.sh`
+のように証明書も `build-app.sh` と同様に指定でき、その場合は **DMG 本体もその証明書で
+署名されます**（未指定の ad-hoc の場合、DMG は無署名のままです）。
+
+1. DMG を開き、**MultiMuse.app を Applications フォルダへドラッグ**します。
+2. ad-hoc 署名（公証なし）のため初回起動は Gatekeeper にブロックされます。**ブロックは
+   quarantine 属性が付いたときだけ**起きます（ブラウザのダウンロード・AirDrop 等で
+   受け取った場合。このリポジトリで `scripts/make-dmg.sh` を実行して作った DMG をそのまま
+   開く場合は付きません）。対処は macOS のバージョンで異なります:
+   - **macOS 14 以前**: Finder で MultiMuse.app を**右クリック →「開く」**→ ダイアログで
+     もう一度**「開く」**。
+   - **macOS 15 / 26**: Finder でまず**ダブルクリック**して起動を試します（この時点では
+     必ずブロックされます）。その後**システム設定 > プライバシーとセキュリティ**を開くと
+     **「このまま開く」**ボタンが現れるので押し、パスワードを入力します。このボタンは
+     **起動がブロックされた後にしか表示されません**（「右クリック → 開く」での回避は
+     macOS 14 までで、macOS 15 以降では使えません）。
+3. **「壊れているため開けません。ゴミ箱に入れる必要があります」と表示される場合**は
+   「このまま開く」は出ません（ad-hoc 署名 + quarantine の組み合わせで Apple Silicon で
+   起きることがあります）。**ゴミ箱には入れず**、quarantine 属性を外してください
+   （その他の理由で開けない場合もこの対処を試してください）:
+   `xattr -dr com.apple.quarantine /Applications/MultiMuse.app`
+
 ## セッション分離の仕組み（重要）
 
 - 各ペインは **`WKWebsiteDataStore(forIdentifier:)` に固定 UUID を与えた独立ストア**を持ち、
@@ -160,6 +190,7 @@ Tests/MultiMuseCoreTests/         純粋ロジックの単体テスト（52 件�
 Tests/MultiMuseWebKitTests/       モック HTML を実 WKWebView で検証
 Tests/Fixtures/                   モックページ（手動確認用）
 scripts/build-app.sh              .app 組み立て + ad-hoc 署名
+scripts/make-dmg.sh               DMG インストーラー生成（dist/ へ）
 scripts/verify.sh                 ビルド〜検証一式
 Support/                          Info.plist / entitlements
 ```
