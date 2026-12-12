@@ -68,6 +68,8 @@ final class CoordinationController {
     @ObservationIgnored private var notificationsAuthorized = false
     /// ペインごとの最終自動転送時刻（同一生成への二重転送防止）
     @ObservationIgnored private var lastRelayAt: [PaneID: Date] = [:]
+    /// processPendingTasks の再入防止
+    @ObservationIgnored private var isProcessingTasks = false
     @ObservationIgnored private let logger = Logger(subsystem: "com.multimuse.app", category: "coordination")
 
     init() {
@@ -143,8 +145,12 @@ final class CoordinationController {
         // タスク収集: 3 秒ポーリングでは短い生成（generating の観測自体が飛ぶ）を
         // 見逃すため、pending のタスクがある間は毎秒、入力待ちペインの回答抽出を試みる。
         // 送信前に記録した基準応答から変化した場合のみ「完了」とする。
-        if tasks.records.contains(where: { !$0.isComplete }) {
-            Task { await self.processPendingTasks() }
+        if !isProcessingTasks, tasks.records.contains(where: { !$0.isComplete }) {
+            isProcessingTasks = true
+            Task { [weak self] in
+                await self?.processPendingTasks()
+                self?.isProcessingTasks = false
+            }
         }
 
         // 自動転送の取りこぼし補完: 直近 10 秒内に生成を観測し、その生成以降まだ
@@ -325,17 +331,18 @@ final class CoordinationController {
 
     /// 3 秒ポーリングでは短い生成の遷移を取りこぼすため、pending タスクがある間は
     /// 毎秒、入力待ちペインの回答抽出を試みる（基準応答から変化した場合のみ完了）。
+    /// baseline が未記録（抽出失敗）のエントリは遷移検知かタイムアウトに委ねる。
     private func processPendingTasks() async {
         guard let appState else { return }
         let now = Date()
         for record in tasks.records where !record.isComplete {
             guard now.timeIntervalSince(record.sentAt) >= 3 else { continue }
             for entry in record.entries where entry.status == .pending {
+                guard let baseline = entry.baseline else { continue }
                 let pane = appState.panes[entry.pane.index]
                 guard pane.state == .idle else { continue }
                 let extraction = await pane.extractLatestResponse()
-                guard extraction.ok, let text = extraction.text, !text.isEmpty else { continue }
-                if let baseline = entry.baseline, baseline == text { continue }
+                guard extraction.ok, let text = extraction.text, !text.isEmpty, text != baseline else { continue }
                 markTaskAnswer(record: record, pane: pane, extraction: extraction)
             }
         }
@@ -343,11 +350,14 @@ final class CoordinationController {
 
     private func markTaskAnswer(record: TaskRecord, pane: PaneController, extraction: ExtractionResult) {
         let ok = extraction.ok && extraction.text != nil
+        var applied = false
         tasks.update(id: record.id) { rec in
-            TaskTracker.update(record: &rec, pane: pane.config.id,
-                               status: ok ? .done : .failed,
-                               answer: extraction.text, at: Date())
+            applied = TaskTracker.update(record: &rec, pane: pane.config.id,
+                                         status: ok ? .done : .failed,
+                                         answer: extraction.text, at: Date())
         }
+        // 適用されたときだけ履歴に書く（競合で先に完了済みなら二重記録しない）
+        guard applied else { return }
         history.append(.taskUpdate(taskID: record.id, pane: pane.config.id,
                                    status: ok ? .done : .failed))
         if ok, let text = extraction.text {

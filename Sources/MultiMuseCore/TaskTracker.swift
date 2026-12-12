@@ -64,13 +64,16 @@ public struct TaskRecord: Codable, Equatable, Sendable, Identifiable {
 
 public enum TaskTracker {
     /// 1 エントリの状態を更新する（pending 以外への二重更新は無視）。
+    /// 実際に更新が適用されたかを返す（履歴の二重記録防止に使う）。
+    @discardableResult
     public static func update(record: inout TaskRecord, pane: PaneID, status: PaneTaskStatus,
-                              answer: String?, at: Date) {
-        guard let i = record.entries.firstIndex(where: { $0.pane == pane }) else { return }
-        guard record.entries[i].status == .pending else { return }
+                              answer: String?, at: Date) -> Bool {
+        guard let i = record.entries.firstIndex(where: { $0.pane == pane }) else { return false }
+        guard record.entries[i].status == .pending else { return false }
         record.entries[i].status = status
         record.entries[i].answer = answer
         record.entries[i].finishedAt = at
+        return true
     }
 
     /// タイムアウト適用。更新があった pane を返す。

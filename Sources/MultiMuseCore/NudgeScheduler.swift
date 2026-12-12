@@ -37,6 +37,10 @@ public struct NudgeScheduler: Sendable {
     public private(set) var lastSentAt: Date?
     public private(set) var stopped = false
     public private(set) var stopReason: String?
+    /// 最初の tick 時刻。unknown が続いた場合の停止判定に使う。
+    public private(set) var firstTickAt: Date?
+    /// unknown がこの秒数続いたら停止（状態を判定できないまま動き続けないため）。
+    public static let unknownGraceSeconds: TimeInterval = 60
 
     public init(config: NudgeConfig = .standard) {
         self.config = config
@@ -62,6 +66,7 @@ public struct NudgeScheduler: Sendable {
     /// unknown（未プローブ）のうちには送らない。プローブが実状態を返してから送る。
     public mutating func tick(now: Date, state: PaneState) -> NudgeTickOutcome {
         if stopped { return .noAction }
+        if firstTickAt == nil { firstTickAt = now }
         switch state {
         case .generating:
             stop(reason: "生成が開始されたため自動ナッジを停止")
@@ -73,6 +78,11 @@ public struct NudgeScheduler: Sendable {
             stop(reason: "未ログインのため自動ナッジを停止")
             return .stopped(stopReason ?? "")
         case .unknown:
+            // 状態が確定しないまま垂れ流しにしない: 猶予を過ぎたら停止する
+            if let start = firstTickAt, now.timeIntervalSince(start) >= Self.unknownGraceSeconds {
+                stop(reason: "ペイン状態を判定できないため自動ナッジを停止")
+                return .stopped(stopReason ?? "")
+            }
             return .noAction
         case .idle:
             break

@@ -62,6 +62,18 @@ final class NudgeSchedulerTests: XCTestCase {
         XCTAssertEqual(s.sentCount, 1)
     }
 
+    func testUnknownGracePeriodStops() {
+        var s = NudgeScheduler(config: NudgeConfig(intervalMinutes: 1, maxCount: 3, presetIndex: 0))
+        XCTAssertEqual(s.tick(now: t0, state: .unknown), .noAction)
+        XCTAssertEqual(s.tick(now: t0.addingTimeInterval(59), state: .unknown), .noAction)
+        if case .stopped(let reason) = s.tick(now: t0.addingTimeInterval(60), state: .unknown) {
+            XCTAssertTrue(reason.contains("判定できない"), reason)
+        } else {
+            XCTFail("unknown 継続では 60 秒後に停止するべき")
+        }
+        XCTAssertTrue(s.finished)
+    }
+
     func testRemainingNeverNegative() {
         var s = NudgeScheduler(config: NudgeConfig(intervalMinutes: 1, maxCount: 1, presetIndex: 0))
         _ = s.tick(now: t0, state: .idle)
