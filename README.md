@@ -1,1 +1,162 @@
 # multi-muse
+
+muse.ai を 4 アカウント同時に使うための macOS アプリ。2x2 のペインに muse.ai を開き、
+**Slack / GitHub などの外部サービスに頼らない**ローカル完結の連携機能（一斉送信・プリセット・
+自動ナッジ・回答転送・タスク収集・ローカル履歴）を提供します。
+
+| ペイン | 位置 | アカウント（初回ログイン用の想定） |
+|---|---|---|
+| 1号 | 左上 | kawai@muse.ai |
+| 2号 | 右上 | xaxa@muse.ai |
+| 3号 | 左下 | takezou@muse.ai |
+| 4号 | 右下 | 4go@muse.ai |
+
+## ビルドと起動
+
+要件: Xcode（Swift 6.x ツールチェイン）、macOS 14 以降。
+
+```bash
+scripts/build-app.sh        # swift build -c release + .app 組み立て + ad-hoc 署名
+open build/MultiMuse.app    # 必ず .app バンドル経由で起動（swift run は非保証）
+```
+
+- 生成物: **`build/MultiMuse.app`**（Bundle ID: `com.multimuse.app`、ad-hoc 署名）
+- サンドボックスなし / Hardened Runtime なし。`SIGN_IDENTITY=自分の証明書名 scripts/build-app.sh`
+  で自己署名証明書も指定可（マイクの TCC 許可をビルド間で維持したい場合）。
+- 一括検証: `scripts/verify.sh`（swift build + swift test + .app 組み立て + スナップショット +
+  データストア分離テスト + JS モックテスト）
+
+## セッション分離の仕組み（重要）
+
+- 各ペインは **`WKWebsiteDataStore(forIdentifier:)` に固定 UUID を与えた独立ストア**を持ち、
+  Cookie・LocalStorage・セッションがペイン間で完全に分離されます。
+- UUID は `Sources/MultiMuseCore/PaneConfig.swift` に固定値で直書きされています。**この値を
+  変えるとそのペインは未ログイン状態に戻ります**（削除ではなく「見えなくなる」）。逆に言えば、
+  ログインはペインごとに 1 回だけ行えば再起動後も維持されます。
+- 保存場所は Bundle ID ごとに分かれるため、**`com.multimuse.app` は変更しないでください**。
+- 分離と永続化の自動検証: `-MMSelfTest write` → `-MMSelfTest read`（`scripts/verify.sh` が実行）。
+
+## 初回ログイン手順
+
+1. アプリを起動し、各ペインのラベルバーのアカウント名（例: 1号 kawai@muse.ai）に対応する
+   アカウントで muse.ai にログインします。⌘1〜⌘4 でペインをフォーカスできます。
+2. OAuth ポップアップ（Google 等）はペイン内ポップアップで開き、元ペインと同じデータストアを
+   共有するため、認証結果はそのペインのセッションに入ります。
+3. メールのマジックリンクが既定のブラウザで開いてしまった場合は、URL をコピーして
+   **⌘⇧O**（クリップボードの URL をフォーカス中のペインで開く）でペイン内に取り込みます。
+4. ⌘Q で終了 → 再起動してログインが維持されていることを確認してください。
+
+## 連携機能（外部サービス不要）
+
+### ブロードキャスト（下部バー）
+- テキストを入力し、対象チェックボックス（1号〜4号 / 全員）で送信先を選んで「送信」。
+- 選択ペインのチャット入力欄に JS でテキストを注入し、送信ボタン候補をクリック（なければ
+  Enter を送出）。ペインごとの成功/失敗をドットとサマリで表示します。
+- 失敗があった場合はそのペインをフォーカスし、「失敗テキストをコピー」でクリップボード
+  フォールバックが使えます。
+- 「タスクとして記録」を有効にすると送信がタスクになり、各ペインの生成完了後に回答を自動
+  取得して「タスク結果…」パネルに横並びで表示します（タイムアウト 10 分）。
+
+### プリセット
+- 1 クリックで選択ペインへ送信できる定型文。「プリセット編集…」で追加・編集・削除ができ、
+  `~/Library/Application Support/MultiMuse/presets.json` に保存されます。
+
+### ペイン状態モニタリング
+- 約 3 秒ごとに DOM をプローブし、ラベルバーに状態を表示します:
+  生成中（オレンジ）/ 入力待ち（緑）/ 承認待ち（赤）/ 未ログイン（グレー）/ **不明**
+  （判定できない場合は決して推測せず「不明」を表示）。
+- 生成完了（generating→idle）と承認待ちの検出で macOS 通知（要許可）+ Dock バッジ表示。
+  ペインをフォーカスするとバッジが減ります。
+
+### 自動ナッジ（ラベルバーのタイマーアイコン）
+- ペインごとに「間隔（分）」「最大回数（上限必須）」「プリセット」を設定して開始。
+- 実行中は残回数を表示。生成が始まったら自動停止、上限到達でも停止します。
+
+### 回答の転送（ラベルバーの紙飛行機アイコン）
+- 「1号 へ転送」などで、そのペインの直近のアシスタント応答を抽出して引用付き
+  （`【転送】N号 の回答…`）で別ペインに送ります。既定の送り先候補に 1号 を含みます。
+- 「生成完了時に 1号 へ自動転送」トグルで、generating→idle 遷移時に自動転送
+  （1号 自身は転送先にならない、既定 OFF）。
+
+### ローカル履歴
+- 送信・回答・状態変化・ナッジ・転送を
+  `~/Library/Application Support/MultiMuse/history.jsonl` に追記保存。
+  「履歴…」パネルで閲覧し、Markdown でエクスポート（保存パネル）できます。
+  外部サービスへの送信は一切ありません。
+
+### キーボード
+| キー | 動作 |
+|---|---|
+| ⌘R | フォーカス中のペインを再読み込み（ポップアップがキーならポップアップ） |
+| ⌘1〜⌘4 | ペインにフォーカス |
+| ⌘⇧H | ホームへ |
+| ⌘⇧O | クリップボードの URL をフォーカス中のペインで開く |
+
+## Slack / GitHub を使わない連携フロー例
+
+1. ブロードキャストバーで 4 ペインに「現在の進捗と次アクションをこのチャットで報告して
+   ください。」を「タスクとして記録」で一斉送信。
+2. 各ペインの生成完了を通知とバッジで把握。完了した回答がタスク結果パネルに 4 列で並び、
+   クロスチェック（クォーラム比較）ができる。
+3. 1号 の回答が良い場合はラベルバーの転送メニューで 2号〜4号 に引用転送し、それを叩台に
+   再生成させる。返事が止まったペインは自動ナッジで追い込む。
+4. ここまでの流れと回答はすべてローカル履歴に残り、Markdown で持ち出せる。
+
+## 既知の制限・未検証事項
+
+- **DOM 注入・抽出は実機のログイン後 muse.ai DOM に対して未検証です。** セレクタは一般的な
+  チャット UI 向けの候補 + フォールバックで構成しており、モックページ（`Tests/Fixtures/`、
+  `-MMSelfTestJS builtin`、WKWebView テスト）では動作確認済みですが、実 DOM の構造次第で
+  失敗します。失敗時は「入力欄が見つかりません」等が表示され、クリップボードフォールバック
+  に落ちます。**ログイン後に必ず次の確認をしてください:** 1) ブロードキャストの送信が各
+  ペインで成功するか 2) 状態表示（生成中/入力待ち）が実ページで合うか 3) 転送・タスク収集
+  の回答抽出が取れるか。ずれる場合は `Sources/MultiMuseCore/ChatInjector.swift` /
+  `PaneStateProbe.swift` / `ResponseExtractor.swift` のセレクタを調整します。
+- **パスキー / WebAuthn はサードパーティアプリの WKWebView では事実上使えません。**
+  パスワード・メールコード・OAuth でログインしてください。OAuth ポップアップは Google 等の
+  UA 判定で弾られる可能性があります（UA に Safari トークンを付与して緩和していますが
+  規約上グレー）。
+- **User Agent**: `applicationNameForUserAgent` で `Version/26.0 Safari/605.1.15` を追加して
+  います。WebKit 既定 UA に重複して付くことがありますが害はありません。muse.ai が WebView
+  を明示排除する場合は技術的な回避策はありません（Safari / Chrome のプロファイル機能が代替）。
+- muse.ai の音声入力が Web Speech API ベースの場合、WKWebView では動かない可能性があります
+  （Info.plist には予防的に Usage Description を設定済み）。
+- ad-hoc 署名のため、ビルドごとにマイク等の TCC 許可が再発する場合があります。
+- ポップアップ型 OAuth の自動クローズは「認証ホスト → muse.ai 遷移」のヒューリスティックです。
+  `postMessage + window.close()` 型の正規フローはそのまま動きます。
+- 通知はユーザに許可を求めた場合のみ出ます。許可が得られない場合はバッジのみ機能します。
+- 状態プローブはヒューリスティックであり、確度のない状態は「不明」と表示されます（偽装なし）。
+
+## 開発
+
+```
+Package.swift                     SwiftPM（macOS 14、Swift 5 モード）
+Sources/MultiMuseCore/            UI に依存しない純粋ロジック（テスト対象）
+  PaneConfig.swift                  4 ペイン定義（固定 UUID・アカウント）
+  LinkPolicy.swift                  新規ウィンドウの開き先判定
+  DownloadNaming.swift              ダウンロードのユニーク命名
+  PaneStateProbe.swift              状態プローブ JS + 状態マッピング
+  ChatInjector.swift                チャット入力への注入 + 送信 JS
+  ResponseExtractor.swift           直近応答の抽出 + 引用転送文
+  NudgeScheduler.swift              自動ナッジの純粋スケジューラ
+  TaskTracker.swift                 タスク収集の状態遷移
+  HistoryRecord.swift               履歴レコード + JSONL/Markdown
+  Preset.swift                      プリセット + 永続化
+  MockChatHTML.swift                モックチャットページ
+Sources/MultiMuse/                アプリ本体
+  MultiMuseApp.swift                エントリ（Window シーン 1 つ）+ メニュー
+  AppState.swift / PaneController.swift   ペインの長寿命オーナー
+  GridSplitViewController.swift     2x2 NSSplitView（縦ディバイダー同期）
+  PaneContainerView.swift / LabelBar.swift / NudgePopover.swift
+  WebDelegate.swift / PopupWindowController.swift / DownloadCoordinator.swift
+  CoordinationController.swift      一斉送信・ナッジ・転送・タスク・通知の統括
+  BroadcastBar.swift / ResultsPanel.swift / Panels.swift
+  Stores.swift                      プリセット/履歴ストア
+  DebugHooks.swift                  検証フック（スナップショット・自己テスト）
+Tests/MultiMuseCoreTests/         純粋ロジックの単体テスト（52 件）
+Tests/MultiMuseWebKitTests/       モック HTML を実 WKWebView で検証
+Tests/Fixtures/                   モックページ（手動確認用）
+scripts/build-app.sh              .app 組み立て + ad-hoc 署名
+scripts/verify.sh                 ビルド〜検証一式
+Support/                          Info.plist / entitlements
+```
