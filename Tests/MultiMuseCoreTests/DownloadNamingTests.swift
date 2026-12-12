@@ -51,4 +51,28 @@ final class DownloadNamingTests: XCTestCase {
         XCTAssertTrue(url.path.hasPrefix(dir.path))
         XCTAssertTrue(url.path.hasSuffix("a.txt"))
     }
+
+    func testPathSeparatorsStripped() {
+        let dir = makeDir()
+        let url = DownloadNaming.uniqueDestination(in: dir, suggested: "evil/dir/report.pdf") { _ in false }
+        XCTAssertEqual(url.lastPathComponent, "report.pdf")
+        XCTAssertTrue(url.path.hasPrefix(dir.path), "suggestedFilename にパス区切りがあっても dir 外へ出ない")
+        let absolute = DownloadNaming.uniqueDestination(in: dir, suggested: "/etc/passwd") { _ in false }
+        XCTAssertEqual(absolute.lastPathComponent, "passwd")
+        XCTAssertTrue(absolute.path.hasPrefix(dir.path))
+    }
+
+    func testDotAndDotDotRejected() {
+        let dir = makeDir()
+        XCTAssertEqual(DownloadNaming.uniqueDestination(in: dir, suggested: ".") { _ in false }.lastPathComponent,
+                       "download", "\".\" はそのまま宛先にしない")
+        XCTAssertEqual(DownloadNaming.uniqueDestination(in: dir, suggested: "..") { _ in false }.lastPathComponent,
+                       "download", "\"..\" はそのまま宛先にしない")
+        XCTAssertEqual(DownloadNaming.uniqueDestination(in: dir, suggested: "../..") { _ in false }.lastPathComponent,
+                       "download")
+        XCTAssertEqual(DownloadNaming.uniqueDestination(in: dir, suggested: "/") { _ in false }.lastPathComponent,
+                       "download")
+        XCTAssertEqual(DownloadNaming.uniqueDestination(in: dir, suggested: "foo/") { _ in false }.lastPathComponent,
+                       "foo", "末尾スラッシュは lastPathComponent で落ちる")
+    }
 }

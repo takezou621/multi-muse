@@ -69,7 +69,11 @@ public enum ResponseExtractor {
     }()
 
     /// ペインの WebView に対して evaluateJavaScript するスクリプト。
-    /// 複数のセレクタ候補から最内要素のみを残し、文書順で最後の非空要素を返す。
+    /// 全セレクタ候補の一致を集め、要素間の包含で祖先（ラッパー）を落とした上で、
+    /// セレクタ優先度（インデックスが小さいほど高優先度）が最も高い一致群を採用し、
+    /// その中で文書順の最後（実質、最新の応答）を使う。
+    /// 文書順で全体から最後を取ると低優先度の後続要素が高優先度の応答を上書きし、
+    /// 優先度だけを先に解決するとラッパーが内側の応答を抱え込むため、この順序にする。
     /// 判定できない場合は ok:false を返す（決して推測で埋めない）。
     public static let jsSource: String = #"""
     (() => {
@@ -85,30 +89,46 @@ public enum ResponseExtractor {
         const s = getComputedStyle(el);
         return s.visibility !== 'hidden' && s.display !== 'none';
       };
+      const pick = (cands) => {
+        cands = cands.filter((a) => !cands.some((b) => b !== a && a.contains(b)));
+        for (let i = cands.length - 1; i >= 0; i--) {
+          const t = (cands[i].innerText || cands[i].textContent || '').trim();
+          if (t.length > 0) return cands[i];
+        }
+        return null;
+      };
+      // 応答本文になり得ない要素。優先度の早い緩いセレクタ
+      //（[class*="assistant" i] 等）がラベル・見出し・ボタンを拾って、後続の
+      // .markdown-body 等より先に確定してしまう誤抽出を防ぐ。
+      const NON_RESPONSE_RE = /^(button|a|input|select|textarea|option|label|img|svg|video|audio|iframe|nav|header|footer)$/i;
       const seen = new Set();
-      let cands = [];
-      for (const s of sels) {
+      let hadCandidates = false;
+      // まず全セレクタの一致を集め、要素間の包含で祖先を落としてから（スレッド
+      // ラッパーが応答本文を丸ごと抱え込むのを防ぐ）、優先度を解決する。
+      const matches = [];
+      sels.forEach((s, prio) => {
         for (const el of Array.from(document.querySelectorAll(s))) {
           if (!el || seen.has(el)) continue;
           seen.add(el);
           if (!vis(el)) continue;
-          cands.push(el);
+          if (NON_RESPONSE_RE.test(el.tagName || '')) continue;
+          try { if (el.closest('button, label')) continue; } catch (e2) {}
+          matches.push({ el: el, prio: prio });
+        }
+      });
+      hadCandidates = matches.length > 0;
+      const innermost = matches.filter((a) => !matches.some((b) => b !== a && a.el.contains(b.el)));
+      const prios = Array.from(new Set(innermost.map((m) => m.prio))).sort((x, y) => x - y);
+      for (const prio of prios) {
+        const target = pick(innermost.filter((m) => m.prio === prio).map((m) => m.el));
+        if (target) {
+          const text = (target.innerText || target.textContent || '').trim();
+          let desc = '';
+          try { desc = target.getAttribute('data-role') || target.className || target.tagName.toLowerCase(); } catch (e) { desc = target.tagName.toLowerCase(); }
+          return JSON.stringify({ ok: true, text: text, selector: String(desc).slice(0, 80) });
         }
       }
-      if (cands.length === 0) return JSON.stringify({ ok: false, reason: 'no-candidate' });
-      cands = cands.filter((a) => !cands.some((b) => b !== a && a.contains(b)));
-      if (cands.length === 0) return JSON.stringify({ ok: false, reason: 'only-containers' });
-      cands.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
-      let target = null;
-      for (let i = cands.length - 1; i >= 0; i--) {
-        const t = (cands[i].innerText || cands[i].textContent || '').trim();
-        if (t.length > 0) { target = cands[i]; break; }
-      }
-      if (!target) return JSON.stringify({ ok: false, reason: 'empty-text' });
-      const text = (target.innerText || target.textContent || '').trim();
-      let desc = '';
-      try { desc = target.getAttribute('data-role') || target.className || target.tagName.toLowerCase(); } catch (e) { desc = target.tagName.toLowerCase(); }
-      return JSON.stringify({ ok: true, text: text, selector: String(desc).slice(0, 80) });
+      return JSON.stringify({ ok: false, reason: hadCandidates ? 'empty-text' : 'no-candidate' });
     })()
     """#
 }

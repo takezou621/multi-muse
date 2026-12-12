@@ -28,14 +28,14 @@ final class DownloadCoordinator: NSObject, WKDownloadDelegate {
                   completionHandler: @escaping (URL?) -> Void) {
         let directory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
+        // 進行中のダウンロードの宛先も衝突判定に含める（WKDownload は完了時に
+        // ファイルを作るため、ディスク上ではまだ見えない）。
+        let inFlight = Set(entries.values.compactMap { $0.destination?.path })
         let destination = DownloadNaming.uniqueDestination(in: directory, suggested: suggestedFilename) {
-            FileManager.default.fileExists(atPath: $0.path)
+            inFlight.contains($0.path) || FileManager.default.fileExists(atPath: $0.path)
         }
-        // ファイルを先に作って場所を確保する（チェックと使用の競合で WKDownload が
-        // 失敗するのを防ぐ。WKDownload は上書きで書き込む）
-        if !FileManager.default.fileExists(atPath: destination.path) {
-            FileManager.default.createFile(atPath: destination.path, contents: nil)
-        }
+        // WKDownload は宛先に既存ファイルがあると失敗するため、ここでファイルを
+        // 先に作ってはいけない。uniqueDestination が衝突しないパスを返すに任せる。
         entries[ObjectIdentifier(download)]?.destination = destination
         entries[ObjectIdentifier(download)]?.pane?.statusMessage = "保存中… \(destination.lastPathComponent)"
         completionHandler(destination)

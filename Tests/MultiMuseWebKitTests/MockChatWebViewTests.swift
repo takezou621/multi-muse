@@ -107,4 +107,208 @@ final class MockChatWebViewTests: XCTestCase {
         XCTAssertTrue(extractOK, "直近応答を抽出できる（\(lastFailure)）")
         XCTAssertTrue(logoutOK, "ログインフォームは loggedOut")
     }
+
+    // MARK: - 状態プローブの誤検知トラップ（M3）
+
+    /// モックページを読み、chatInputPresent が出るまでポーリングしてから 1 回プローブする。
+    private func probeState(of webView: WKWebView, html: String, timeout: TimeInterval = 8) async throws -> PaneState? {
+        webView.loadHTMLString(html, baseURL: nil)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let json = try await webView.evaluateJavaScript(PaneStateProbe.jsSource) as? String,
+               let signals = PaneStateProbe.decode(json),
+               signals.chatInputPresent || signals.loginForm {
+                return PaneStateProbe.map(signals)
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return nil
+    }
+
+    func testProbeIgnoresTrapElements() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let state = try await probeState(of: webView, html: MockChatHTML.stateTrapVariant)
+        XCTAssertEqual(state, .idle,
+                       "stop を含む無関係ラベル・Confirm password 等のダイアログ・非可視 thinking では idle のまま")
+    }
+
+    func testProbeDetectsApprovalDialogWithExactLabels() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let state = try await probeState(of: webView, html: MockChatHTML.stateApprovalVariant)
+        XCTAssertEqual(state, .approvalWaiting, "確定語そのもののボタンは承認待ちとして検出する")
+    }
+
+    func testProbeDetectsEnglishStopButtonByWordBoundary() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let state = try await probeState(of: webView, html: MockChatHTML.stateGeneratingVariant)
+        XCTAssertEqual(state, .generating, "\\bstop\\b は Stop ボタンに一致する")
+    }
+
+    // MARK: - 抽出のセレクタ優先度（H2）
+
+    func testExtractorRespectsSelectorPriority() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        webView.loadHTMLString(MockChatHTML.priorityVariant, baseURL: nil)
+        var json: String?
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline, json == nil {
+            if let raw = try await webView.evaluateJavaScript(ResponseExtractor.jsSource) as? String {
+                let r = ResponseExtractor.parse(raw)
+                if r.ok {
+                    json = raw
+                    XCTAssertEqual(r.text, "優先度検証: 高優先度セレクタの応答。",
+                                   "文書後方の低優先度セレクタ要素ではなく、高優先度セレクタの応答を選ぶ")
+                }
+            }
+            if json == nil {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        XCTAssertNotNil(json, "抽出に成功すること")
+    }
+
+    /// 緩い高優先度セレクタがスレッドラッパーに一致しても、内側の具体的な応答が
+    /// 優先される（祖先のラッパーは包含フィルタで落とす）。
+    func testExtractorDropsWrapperAncestors() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        webView.loadHTMLString(MockChatHTML.wrapperVariant, baseURL: nil)
+        var text: String?
+        var reason: String?
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline, text == nil {
+            if let raw = try await webView.evaluateJavaScript(ResponseExtractor.jsSource) as? String {
+                let r = ResponseExtractor.parse(raw)
+                if r.ok {
+                    text = r.text
+                } else {
+                    reason = r.reason
+                }
+            }
+            if text == nil {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        XCTAssertEqual(text, "WRAPPER_TEST: 応答本文。",
+                       "ラッパー（タイムスタンプ込み）ではなく内側の応答本文を返す: got \(text ?? reason ?? "nil")")
+    }
+
+    // MARK: - WKDownload 実ダウンロード（H1）
+
+    /// WebDelegate と同じ委譲経路でダウンロードを起こし、DownloadNaming の宛先決定を
+    /// 実際の WKDownload で検証するハーネス。
+    @MainActor
+    private final class DownloadHarness: NSObject, WKNavigationDelegate, WKDownloadDelegate {
+        let directory: URL
+        let preCreate: Bool
+        private(set) var failed = false
+        var onFinish: (() -> Void)?
+        var onFail: ((Error) -> Void)?
+        private var download: WKDownload?
+
+        init(directory: URL, preCreate: Bool) {
+            self.directory = directory
+            self.preCreate = preCreate
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     preferences: WKWebpagePreferences,
+                     decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download, preferences)
+                return
+            }
+            decisionHandler(.allow, preferences)
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            self.download = download
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            self.download = download
+            download.delegate = self
+        }
+
+        func download(_ download: WKDownload,
+                      decideDestinationUsing response: URLResponse,
+                      suggestedFilename: String,
+                      completionHandler: @escaping (URL?) -> Void) {
+            let destination = DownloadNaming.uniqueDestination(in: directory, suggested: suggestedFilename) {
+                FileManager.default.fileExists(atPath: $0.path)
+            }
+            // H1 の負例: 宛先を先に作ると WKDownload が失敗する挙動を再現する。
+            if preCreate {
+                FileManager.default.createFile(atPath: destination.path, contents: nil)
+            }
+            completionHandler(destination)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            onFinish?()
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            failed = true
+            onFail?(error)
+        }
+    }
+
+    /// data: URL への <a download> クリックで実際に WKDownload を走らせる。
+    private func runMockDownload(payload: String, suggestedName: String, preCreate: Bool) async throws
+        -> (failed: Bool, files: [String: String]) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mm-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let b64 = Data(payload.utf8).base64EncodedString()
+        let html = """
+        <!doctype html><html><body>
+        <a id="dl" href="data:text/plain;base64,\(b64)" download="\(suggestedName)">download</a>
+        <script>document.getElementById('dl').click();</script>
+        </body></html>
+        """
+        let harness = DownloadHarness(directory: dir, preCreate: preCreate)
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        webView.navigationDelegate = harness
+        let ended = expectation(description: "download ended")
+        harness.onFinish = { ended.fulfill() }
+        harness.onFail = { _ in ended.fulfill() }
+        webView.loadHTMLString(html, baseURL: nil)
+        await fulfillment(of: [ended], timeout: 15)
+
+        var files: [String: String] = filesIn(dir)
+        return (harness.failed, files)
+    }
+
+    /// 非同期コンテキストから NSEnumerator を直接回さないための同期ヘルパ。
+    private nonisolated func filesIn(_ dir: URL) -> [String: String] {
+        var files: [String: String] = [:]
+        if let enumerator = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil) {
+            for case let url as URL in enumerator {
+                files[url.lastPathComponent] = try? String(contentsOf: url, encoding: .utf8)
+            }
+        }
+        return files
+    }
+
+    func testDownloadSucceedsWithFreshDestination() async throws {
+        let result = try await runMockDownload(payload: "WKDownload mock payload",
+                                               suggestedName: "report.txt", preCreate: false)
+        XCTAssertFalse(result.failed, "既存ファイルのない宛先ではダウンロードが成功する")
+        XCTAssertEqual(result.files.count, 1, "ファイルは 1 つだけ作られる: \(result.files)")
+        XCTAssertEqual(result.files.values.first, "WKDownload mock payload")
+    }
+
+    func testDownloadFailsWhenDestinationPreExists() async throws {
+        let result = try await runMockDownload(payload: "WKDownload mock payload",
+                                               suggestedName: "report.txt", preCreate: true)
+        XCTAssertTrue(result.failed, "先にファイルを作った宛先では WKDownload が失敗する（H1 の原因挙動）")
+    }
 }

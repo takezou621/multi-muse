@@ -21,6 +21,11 @@ public enum ChatInjector {
             case "evaluate-failed": return "ページの評価に失敗しました"
             case "send-not-confirmed": return "送信を確認できませんでした（入力欄がクリアされません）"
             case "send-not-executed": return "送信ボタンが見つからず送信できません"
+            case "not-muse-host": return "muse.ai 以外のページには送信できません"
+            case "host-unknown": return "ページの状態を確認できませんでした（muse.ai かどうか不明）"
+            case "input-not-empty": return "入力欄に下書きがあるため送信しません"
+            case "input-unknown": return "入力欄の状態を確認できませんでした"
+            case "pane-unavailable": return "ペインが利用できません"
             default: return "失敗（\(reason ?? "unknown")）"
             }
         }

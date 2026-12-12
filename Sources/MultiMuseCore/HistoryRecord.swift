@@ -20,7 +20,7 @@ public struct HistoryRecord: Codable, Equatable, Sendable, Identifiable {
         case answer(pane: PaneID, characters: Int, preview: String)
         case stateChange(pane: PaneID, from: PaneState, to: PaneState)
         case nudge(pane: PaneID, action: String)
-        case relay(from: PaneID, to: PaneID, characters: Int, auto: Bool)
+        case relay(from: PaneID, to: PaneID, characters: Int, auto: Bool, note: String? = nil)
         case taskUpdate(taskID: UUID, pane: PaneID, status: PaneTaskStatus)
     }
 
@@ -48,8 +48,10 @@ public struct HistoryRecord: Codable, Equatable, Sendable, Identifiable {
             return "\(pane.rawValue)号 状態: \(from.japanese) → \(to.japanese)"
         case .nudge(let pane, let action):
             return "\(pane.rawValue)号 ナッジ: \(action)"
-        case .relay(let from, let to, let characters, let auto):
-            return "\(from.rawValue)号 → \(to.rawValue)号 転送（\(characters) 文字\(auto ? ", 自動" : "")）"
+        case .relay(let from, let to, let characters, let auto, let note):
+            var s = "\(from.rawValue)号 → \(to.rawValue)号 転送（\(characters) 文字\(auto ? ", 自動" : "")）"
+            if let note { s += " — \(note)" }
+            return s
         case .taskUpdate(_, let pane, let status):
             return "\(pane.rawValue)号 タスク状態: \(status.rawValue)"
         }

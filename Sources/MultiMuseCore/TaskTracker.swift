@@ -63,6 +63,30 @@ public struct TaskRecord: Codable, Equatable, Sendable, Identifiable {
 }
 
 public enum TaskTracker {
+    /// 生成完了の確定（自動転送・回答抽出）前に idle が続いていなければならない秒数。
+    /// プローブは 3 秒間隔のため、連続 2 回以上の idle 観測（= 4 秒以上の持続）に相当する。
+    public static let completionMinimumIdleSeconds: TimeInterval = 4
+
+    /// 生成完了（generating → idle）遷移の判定。
+    public static func isGenerationTransition(from: PaneState, to: PaneState) -> Bool {
+        from == .generating && to == .idle
+    }
+
+    /// 毎秒ポーリングでの完了判定。idle + baseline 差分だけでは完了にしない
+    /// （生成が起きていない純粋な抽出ドリフトを誤完了させるため）。
+    /// 「送信（sentAt）以降に generating を観測し、かつ idle が一定秒続いている」
+    /// ことを要求する。idleSince はプローブが idle を観測し始めた時刻。
+    /// 短い生成の観測取りこぼしは送信直後の連続プローブ（アプリ側 probeRapidly）
+    /// で埋める。
+    public static func pollingCanComplete(state: PaneState, lastGeneratingAt: Date?, idleSince: Date?,
+                                          sentAt: Date, now: Date,
+                                          minimumIdleSeconds: TimeInterval = TaskTracker.completionMinimumIdleSeconds) -> Bool {
+        guard state == .idle,
+              let generatedAt = lastGeneratingAt, generatedAt > sentAt,
+              let since = idleSince, now.timeIntervalSince(since) >= minimumIdleSeconds else { return false }
+        return true
+    }
+
     /// 1 エントリの状態を更新する（pending 以外への二重更新は無視）。
     /// 実際に更新が適用されたかを返す（履歴の二重記録防止に使う）。
     @discardableResult

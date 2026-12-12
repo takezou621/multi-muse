@@ -6,7 +6,13 @@ public enum DownloadNaming {
     /// dir 内で suggested が衝突していれば "name (1).ext", "name (2).ext" … を返す。
     /// exists は衝突判定（テスト可能なように注入する）。
     public static func uniqueDestination(in dir: URL, suggested: String, exists: (URL) -> Bool) -> URL {
-        let name = suggested.isEmpty ? "download" : suggested
+        // suggestedFilename はページ由来のためパス区切りを含む可能性がある。
+        // lastPathComponent でディレクトリ脱出を防ぎ、"." / ".." / "/" は拒否する。
+        var raw = (suggested as NSString).lastPathComponent
+        if raw.isEmpty || raw == "." || raw == ".." || raw == "/" {
+            raw = "download"
+        }
+        let name = raw
         var base = name
         var ext = ""
         if let dot = name.lastIndex(of: "."), dot != name.startIndex, dot != name.index(before: name.endIndex) {

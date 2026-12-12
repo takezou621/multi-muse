@@ -47,6 +47,56 @@ final class TaskTrackerTests: XCTestCase {
         XCTAssertEqual(c.failed, 2)
         XCTAssertEqual(c.pending, 1)
     }
+
+    // MARK: - 完了判定の状態機械（H2/M5）
+
+    /// generating → idle 遷移だけが生成完了として認められる。
+    func testGenerationTransitionOnlyCompletesOnGeneratingToIdle() {
+        XCTAssertTrue(TaskTracker.isGenerationTransition(from: .generating, to: .idle))
+        XCTAssertFalse(TaskTracker.isGenerationTransition(from: .idle, to: .idle), "idle → idle は遷移ではない")
+        XCTAssertFalse(TaskTracker.isGenerationTransition(from: .unknown, to: .idle))
+        XCTAssertFalse(TaskTracker.isGenerationTransition(from: .generating, to: .approvalWaiting))
+    }
+
+    /// idle だけ（生成の観測なし）ではポーリングで完了にしない。これが誤完了の主要因。
+    func testPollingCannotCompleteOnIdleOnly() {
+        let sentAt = Date(timeIntervalSince1970: 1_000)
+        XCTAssertFalse(TaskTracker.pollingCanComplete(state: .idle, lastGeneratingAt: nil,
+                                                      idleSince: sentAt, sentAt: sentAt, now: sentAt.addingTimeInterval(30)),
+                       "生成を一度も観測していない idle は完了にしない")
+    }
+
+    /// 送信前に観測された生成（lastGeneratingAt ≤ sentAt）はこのタスクの生成ではない。
+    func testPollingRequiresGeneratingObservedAfterSend() {
+        let sentAt = Date(timeIntervalSince1970: 1_000)
+        XCTAssertFalse(TaskTracker.pollingCanComplete(state: .idle, lastGeneratingAt: sentAt.addingTimeInterval(-1),
+                                                      idleSince: sentAt.addingTimeInterval(5),
+                                                      sentAt: sentAt, now: sentAt.addingTimeInterval(30)),
+                       "送信前の生成観測で完了にしない")
+        XCTAssertTrue(TaskTracker.pollingCanComplete(state: .idle, lastGeneratingAt: sentAt.addingTimeInterval(1),
+                                                     idleSince: sentAt.addingTimeInterval(2),
+                                                     sentAt: sentAt, now: sentAt.addingTimeInterval(10)))
+    }
+
+    /// idle が一定秒続いていない（遷移直後の抽出を防ぐデバウンス）うちは完了にしない。
+    func testPollingRequiresSustainedIdle() {
+        let sentAt = Date(timeIntervalSince1970: 1_000)
+        XCTAssertFalse(TaskTracker.pollingCanComplete(state: .idle, lastGeneratingAt: sentAt.addingTimeInterval(1),
+                                                      idleSince: sentAt.addingTimeInterval(6),
+                                                      sentAt: sentAt, now: sentAt.addingTimeInterval(8)),
+                       "idle 直後（デバウンス内）は完了にしない")
+        XCTAssertFalse(TaskTracker.pollingCanComplete(state: .idle, lastGeneratingAt: sentAt.addingTimeInterval(1),
+                                                      idleSince: nil, sentAt: sentAt, now: sentAt.addingTimeInterval(30)),
+                       "idle が観測されていなければ完了にしない")
+        XCTAssertTrue(TaskTracker.pollingCanComplete(state: .idle, lastGeneratingAt: sentAt.addingTimeInterval(1),
+                                                     idleSince: sentAt.addingTimeInterval(6),
+                                                     sentAt: sentAt, now: sentAt.addingTimeInterval(11)),
+                      "idle が閾値以上続いたら完了できる")
+        XCTAssertFalse(TaskTracker.pollingCanComplete(state: .generating, lastGeneratingAt: sentAt.addingTimeInterval(1),
+                                                      idleSince: sentAt.addingTimeInterval(6),
+                                                      sentAt: sentAt, now: sentAt.addingTimeInterval(30)),
+                       "生成中は完了にしない")
+    }
 }
 
 final class PresetCodecTests: XCTestCase {

@@ -195,9 +195,13 @@ enum DebugHooks {
             return false
         }
 
-        // 1. 標準モックを読み込み、チャット入力欄が出るまで待つ
-        await pane.webView.loadHTMLString(MockChatHTML.standard, baseURL: nil)
-        let inputReady = await waitFor(pane, timeoutNanos: 8_000_000_000) { $0.chatInputPresent }
+        // 1. 標準モックを読み込み、チャット入力欄が出るまで待つ。
+        //    baseURL を muse.ai にして、実アプリと同じ「muse.ai ページ」の前提を揃える
+        //    （注入は muse.ai ホストに対してのみ許可されるため）。
+        await pane.webView.loadHTMLString(MockChatHTML.standard, baseURL: URL(string: "https://muse.ai/mock-standard")!)
+        let inputReady = await waitFor(pane, timeoutNanos: 8_000_000_000) {
+            $0.chatInputPresent && $0.url.contains("mock-standard")
+        }
         check("mock-loaded", inputReady, "チャット入力欄が見つかりません")
 
         // 2. 初期状態は入力待ち
@@ -227,9 +231,55 @@ enum DebugHooks {
         check("extract", extracted.ok && (extracted.text ?? "").contains("MOCK_REPLY: セルフテスト送信メッセージ"),
               "got \(gotText)")
 
-        // 7. 未ログイン風モック
-        await pane.webView.loadHTMLString(MockChatHTML.loginVariant, baseURL: nil)
-        let loginReady = await waitFor(pane, timeoutNanos: 8_000_000_000) { $0.loginForm }
+        // 7. 抽出の優先度: 文書後方の低優先度セレクタ要素やボタンではなく、
+        //    高優先度セレクタの応答本文を選ぶ
+        await pane.webView.loadHTMLString(MockChatHTML.priorityVariant, baseURL: URL(string: "https://muse.ai/mock-priority")!)
+        var prio: ExtractionResult?
+        var lastAttempt: ExtractionResult?
+        let prioDeadline = Date().addingTimeInterval(8)
+        while Date() < prioDeadline {
+            let r = await pane.extractLatestResponse()
+            lastAttempt = r
+            if r.ok && r.text == "優先度検証: 高優先度セレクタの応答。" {
+                prio = r
+                break
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        let detail = prio ?? lastAttempt
+        check("extract-priority", prio != nil,
+              "got \((detail?.text ?? detail?.reason ?? "nil").prefix(40))")
+
+        // 8. 状態トラップ: stop を含む無関係ラベル・Confirm password 等のダイアログ・
+        //    非可視 thinking 標識のいずれも idle 判定を崩さない
+        await pane.webView.loadHTMLString(MockChatHTML.stateTrapVariant, baseURL: URL(string: "https://muse.ai/mock-trap")!)
+        let trapReady = await waitFor(pane, timeoutNanos: 8_000_000_000) {
+            $0.chatInputPresent && $0.url.contains("mock-trap")
+        }
+        let trapState = await pane.probeState()
+        check("probe-traps-idle", trapReady && trapState == .idle, "got \(trapState?.rawValue ?? "nil")")
+
+        // 9. 承認ダイアログの正例（確定語そのもののボタン）
+        await pane.webView.loadHTMLString(MockChatHTML.stateApprovalVariant, baseURL: URL(string: "https://muse.ai/mock-approval")!)
+        let apprReady = await waitFor(pane, timeoutNanos: 8_000_000_000) {
+            $0.chatInputPresent && $0.url.contains("mock-approval")
+        }
+        let apprState = await pane.probeState()
+        check("probe-approval", apprReady && apprState == .approvalWaiting, "got \(apprState?.rawValue ?? "nil")")
+
+        // 10. 英語の Stop ボタン（語境界一致の正例）
+        await pane.webView.loadHTMLString(MockChatHTML.stateGeneratingVariant, baseURL: URL(string: "https://muse.ai/mock-gen")!)
+        let genReady = await waitFor(pane, timeoutNanos: 8_000_000_000) {
+            $0.chatInputPresent && $0.stopButton && $0.url.contains("mock-gen")
+        }
+        let genState = await pane.probeState()
+        check("probe-generating-en", genReady && genState == .generating, "got \(genState?.rawValue ?? "nil")")
+
+        // 11. 未ログイン風モック
+        await pane.webView.loadHTMLString(MockChatHTML.loginVariant, baseURL: URL(string: "https://muse.ai/mock-login")!)
+        let loginReady = await waitFor(pane, timeoutNanos: 8_000_000_000) {
+            $0.loginForm && $0.url.contains("mock-login")
+        }
         let s4 = await pane.probeState()
         check("probe-loggedout", loginReady && s4 == .loggedOut, "got \(s4?.rawValue ?? "nil")")
 

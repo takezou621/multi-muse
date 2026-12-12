@@ -59,4 +59,112 @@ public enum MockChatHTML {
     </body>
     </html>
     """
+
+    /// 抽出優先度検証用: 高優先度セレクタ（data-role）に一致する応答を文書前方に、
+    /// 低優先度セレクタ（class*=message）に一致する要素を文書後方に置く。
+    /// さらに文書後方に data-role="assistant" のボタンを置く（ボタンは候補から除外
+    /// しないと「優先度セレクタ内の最後」で誤って拾う）。
+    public static let priorityVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Priority</title></head>
+    <body>
+    <div id="chat">
+      <div data-role="assistant" class="assistant-bubble">優先度検証: 高優先度セレクタの応答。</div>
+    </div>
+    <div class="message-list">
+      <div class="user-message">あとから追加されたユーザー発言。</div>
+    </div>
+    <button data-role="assistant" class="assistant-avatar">アシスタント</button>
+    <div id="composer">
+      <textarea id="input"></textarea>
+      <button aria-label="送信">送信</button>
+    </div>
+    </body>
+    </html>
+    """
+
+    /// 抽出ラッパー検証用: 緩いセレクタ（class*=assistant）に一致するスレッド
+    /// ラッパーの中に、より具体的なセレクタ（.markdown-body）の応答と余分な
+    /// 要素を置く。祖先を落とさないとラッパーの全文（タイムスタンプ込み）を
+    /// 取ってしまう。
+    public static let wrapperVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Wrapper</title></head>
+    <body>
+    <div class="assistant-thread">
+      <div class="markdown-body">WRAPPER_TEST: 応答本文。</div>
+      <div class="timestamp">12:34</div>
+    </div>
+    <div id="composer">
+      <textarea id="input"></textarea>
+      <button aria-label="送信">送信</button>
+    </div>
+    </body>
+    </html>
+    """
+
+    /// 状態プローブ誤検知トラップ: stop を含む無関係ラベル、承認風でないダイアログ
+    /// ボタン、非可視の thinking 標識のいずれも状態判定に影響しないこと（idle になる）。
+    public static let stateTrapVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Traps</title></head>
+    <body>
+    <div class="thinking" style="display:none">考えています…</div>
+    <div id="chat"></div>
+    <div id="composer">
+      <textarea id="input"></textarea>
+      <button aria-label="送信">送信</button>
+      <button id="trap" aria-label="stopgap の語を含むボタン">stopgap</button>
+    </div>
+    <div id="modal" role="dialog">
+      <h2>お知らせ</h2>
+      <button>Continue reading</button>
+      <button>Confirmation email sent</button>
+      <button>確認コードを入力</button>
+      <button>キャンセル</button>
+    </div>
+    </body>
+    </html>
+    """
+
+    /// 承認ダイアログの正例: 確定語そのもののボタン + 複合ラベル（語境界一致）を
+    /// 持つダイアログ（approvalWaiting）。
+    public static let stateApprovalVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Approval</title></head>
+    <body>
+    <div id="chat"></div>
+    <div id="composer">
+      <textarea id="input"></textarea>
+      <button aria-label="送信">送信</button>
+    </div>
+    <div id="modal" role="dialog">
+      <h2>実行しますか？</h2>
+      <button>確認</button>
+      <button>Yes, allow access</button>
+      <button>キャンセル</button>
+    </div>
+    </body>
+    </html>
+    """
+
+    /// 英語の stop ボタン（語境界一致の正例）による generating 判定。
+    public static let stateGeneratingVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Generating EN</title></head>
+    <body>
+    <div id="chat"></div>
+    <div id="composer">
+      <textarea id="input"></textarea>
+      <button aria-label="送信">送信</button>
+      <button id="stop" aria-label="Stop">Stop</button>
+    </div>
+    </body>
+    </html>
+    """
 }
