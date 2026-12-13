@@ -51,6 +51,8 @@ class PaneController:
         self.last_generating_at: Optional[datetime] = None
         self.idle_since: Optional[datetime] = None
         self.pending_generation_complete = False
+        # 直近に反映した状態プローブの生シグナル（制御 API の status が読む）
+        self.last_signals: Optional[ProbeSignals] = None
         self.last_download_path: Optional[Path] = None
 
         self._inject_lock = asyncio.Lock()

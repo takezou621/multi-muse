@@ -29,11 +29,14 @@ rm -rf "$DEST_SHARE/multimuse"
 cp -a "$OMARCHY_DIR/multimuse" "$DEST_SHARE/"
 find "$DEST_SHARE/multimuse" -name '__pycache__' -type d -prune -exec rm -rf {} +
 # ランチャーには実インストール先を埋め込む（~/.local/bin/.. には multimuse/ がないため）
-sed "s|@MULTIMUSE_INSTALLED_HOME@|$DEST_SHARE|" "$OMARCHY_DIR/bin/multimuse" > "$DEST_BIN/multimuse.tmp"
-chmod 755 "$DEST_BIN/multimuse.tmp"
-mv "$DEST_BIN/multimuse.tmp" "$DEST_BIN/multimuse"
+# multimuse-ctl（制御 CLI）も同じ方法で置く
+for launcher in multimuse multimuse-ctl; do
+  sed "s|@MULTIMUSE_INSTALLED_HOME@|$DEST_SHARE|" "$OMARCHY_DIR/bin/$launcher" > "$DEST_BIN/$launcher.tmp"
+  chmod 755 "$DEST_BIN/$launcher.tmp"
+  mv "$DEST_BIN/$launcher.tmp" "$DEST_BIN/$launcher"
+  echo "installed: $DEST_BIN/$launcher"
+done
 install -m644 "$OMARCHY_DIR/packaging/multimuse.desktop" "$DEST_DESKTOP/multimuse.desktop"
-echo "installed: $DEST_BIN/multimuse"
 echo "desktop entry: $DEST_DESKTOP/multimuse.desktop"
 
 # GStreamer の必須シンク要素の確認（無いと WebKitGTK が異常終了する）。
@@ -60,5 +63,5 @@ fi
 
 echo
 echo "アンインストール:"
-echo "  rm -rf '$DEST_SHARE' '$DEST_BIN/multimuse' '$DEST_DESKTOP/multimuse.desktop'"
+echo "  rm -rf '$DEST_SHARE' '$DEST_BIN/multimuse' '$DEST_BIN/multimuse-ctl' '$DEST_DESKTOP/multimuse.desktop'"
 echo "  （セッション/履歴は \$XDG_DATA_HOME/multimuse 等に残ります。消す場合は手動で。）"

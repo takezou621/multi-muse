@@ -304,7 +304,8 @@ IDLE_SIGNALS = ProbeSignals(chat_input_present=True, send_button=True)
 GENERATING_SIGNALS = ProbeSignals(stop_button=True, chat_input_present=True)
 
 
-@unittest.skipUnless(GI, "gi / WebKit2 4.1 が無い環境")
+# coordinator は実行時に gi を import しない（web.pane は TYPE_CHECKING のみ）ので
+# gi のない環境でも実行する
 class CoordinatorTests(_TmpCase):
     def setUp(self) -> None:
         super().setUp()

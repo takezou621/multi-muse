@@ -274,6 +274,11 @@ class DeliverySnapshot:
     # 実際に送信した（注入 ok / 再送クリック ok の）時刻。タスクの完了判定の
     # 「送信以降」の基準にする。まだ送信していない（注入前の失敗・待機中）は None。
     last_sent_at: Optional[float]
+    # 以下は制御 API（multimuse-ctl）向け。monotonic の実行開始時刻・反応の種類・
+    # 最初の注入直前に数えたアシスタント発言数（同一文の返答を新規と判定するため）。
+    started_at: Optional[float] = None
+    reaction: Optional[str] = None
+    baseline_assistant_count: Optional[int] = None
 
 
 @dataclass
@@ -288,6 +293,10 @@ class Delivery:
     timing: DeliveryTiming = field(default_factory=DeliveryTiming)
     id: str = field(default_factory=lambda: str(uuid4()))
     batch_id: Optional[str] = None
+    # 注入前に入力欄で見つけた送信文を「前回の delivery の残り」とみなして再送クリック
+    # してよいか（既定: Swift 版と同じ）。制御 API は False: 送信文を含む入力欄は
+    # ユーザーの下書きかもしれないので、自分で注入するまでは下書きとして扱う。
+    adopt_stale_input: bool = True
     phase: DeliveryPhase = DeliveryPhase.WAITING_READY
     attempts: int = 0
     resubmits: int = 0
@@ -428,10 +437,16 @@ class Delivery:
         if not probe.input_present:
             self.issue = DeliveryIssue.OFF_CHAT
             return DeliveryAction("wait")
-        if self.require_empty_input and not probe.input_empty and not probe.input_has_needle:
+        # 入力欄の送信文を自分の注入の残りとみなせるのは、実際に書き込んだ（かもしれない）
+        # 後だけ（last_sent_at は書き込み済み・送信未確認の結果でだけ入る）。未書き込みの
+        # 失敗（input-not-empty 等）の後に attempts だけで判断すると、送信文を含む
+        # ユーザーの下書きを再送クリックで送ってしまう。
+        own_text = probe.input_has_needle and (self.adopt_stale_input
+                                               or self.last_sent_at is not None)
+        if self.require_empty_input and not probe.input_empty and not own_text:
             self.issue = DeliveryIssue.DRAFT_PRESENT
             return DeliveryAction("wait")
-        if probe.input_has_needle:
+        if own_text:
             # 前回の delivery が入力欄に残した文を送り直す。出現判定の基準を
             # この観測から確定しないと、再送クリックが成功しても出現を検知できず
             # （baseline が None のため）、クリア後の再注入で二重送信になる。
@@ -620,4 +635,8 @@ class Delivery:
             duplicate_suspected=self.duplicate_suspected,
             reacted=self.reaction is not None,
             finished_at=self.finished_at,
-            last_sent_at=self.last_sent_at)
+            last_sent_at=self.last_sent_at,
+            started_at=self.started_at,
+            reaction=None if self.reaction is None else self.reaction.value,
+            baseline_assistant_count=(None if self.baseline is None
+                                      else self.baseline.assistant_count))

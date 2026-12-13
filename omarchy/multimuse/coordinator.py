@@ -10,8 +10,9 @@ import asyncio
 import sys
 import time
 import traceback
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 from uuid import uuid4
 
 from .core import link_policy, tasks as core_tasks
@@ -27,11 +28,31 @@ from .core.tasks import PaneTaskStatus
 from .delivery_runner import DeliveryRunner
 from .panes import ALL_PANES, PaneID
 from .stores import AppStores
-from .web.pane import PaneController
+
+if TYPE_CHECKING:   # 実行時は gi に依存しない（制御 API のテストを gi なしで回すため）
+    from .web.pane import PaneController
 
 RELAY_BLOCK_ATTEMPTS = 4
 RELAY_BLOCK_RETRY_SECONDS = 2.0
 TICK_ERROR_LOG_LIMIT = 5   # 毎秒同じ例外でログが溢れないよう最初の数回だけ出す
+
+
+class PanesBusy(Exception):
+    """送信先ペインに到達確認中の配信または回答待ちのタスクがある（制御 API 送信の拒否）。"""
+
+    def __init__(self, panes: list[PaneID]):
+        super().__init__(", ".join(p.label for p in panes))
+        self.panes = panes
+
+
+@dataclass
+class SendSubmission:
+    """submit_send の結果。batch は配信バッチの dict（終端スナップショットが
+    finish_snapshots に溜まる）、record はタスク記録（返信・タイムアウト）。"""
+
+    batch_id: str
+    batch: dict
+    record: Optional[core_tasks.TaskRecord]
 
 
 class UiHooks:
@@ -78,6 +99,11 @@ class Coordinator:
         self._tick_errors = 0
         self._background: set[asyncio.Task] = set()
         self._is_processing_tasks = False
+        # 送信の準備（baseline 抽出 → tasks.begin → deliveries.start）を直列化する。
+        # Python 3.9 では Lock がループに束縛されるので最初の送信時に作る。
+        self._send_setup_lock: Optional[asyncio.Lock] = None
+        # 回答待ちペインの毎秒プローブが評価待ちで積み重ならないよう、実行中を覚える
+        self._fast_probes: set[PaneID] = set()
 
         # 一斉送信バッチ（全ペインの delivery が終端した時点でサマリ・履歴・退避を更新する）
         self._delivery_batches: dict[str, dict] = {}
@@ -143,10 +169,15 @@ class Coordinator:
         # 到達確認の deadline 強制（評価が戻らなくても未達通知を出せるようにする）
         self.deliveries.watchdog(time.monotonic())
 
-        # 状態プローブ: 各ペインを 3 秒ごと（位相をずらして）
+        # 状態プローブ: 各ペインを 3 秒ごと（位相をずらして）。送信済みで回答待ちの
+        # ペイン（delivery は終端済み）は毎秒プローブし、生成完了の検知を早める。
+        awaiting = self._panes_awaiting_answer()
         for pane in self.panes:
-            if (self._tick_counter + pane.config.id.value) % 3 == 0:
+            pid = pane.config.id
+            if (self._tick_counter + pid.value) % 3 == 0:
                 self._spawn(self._probe(pane))
+            elif pid in awaiting and pid not in self._fast_probes:
+                self._spawn(self._fast_probe(pane))
 
         # ナッジスケジューラ
         for pane in self.panes:
@@ -229,6 +260,13 @@ class Coordinator:
                 self.stores.history_append(HistoryRecord.make_task_update(
                     task_id, pid, PaneTaskStatus.TIMEOUT))
 
+    async def _fast_probe(self, pane: PaneController) -> None:
+        self._fast_probes.add(pane.config.id)
+        try:
+            await self._probe(pane)
+        finally:
+            self._fast_probes.discard(pane.config.id)
+
     async def _probe(self, pane: PaneController) -> None:
         """状態プローブ（delivery ループからも呼ぶ）。1 秒 tick と高速ポーリングが
         同じペインで並行しうるので、old の読み取りと state の更新は await の後に
@@ -241,6 +279,7 @@ class Coordinator:
         if seq < pane.applied_probe_seq:
             return   # より新しいプローブの結果が既に反映済み
         pane.applied_probe_seq = seq
+        pane.last_signals = signals
         old = pane.state
         new = map_signals(signals)
         pane.state = new
@@ -284,22 +323,49 @@ class Coordinator:
             return
         self.is_sending = True
         try:
-            await self._run_broadcast(text, targets, track_as_task)
+            await self.submit_send(text, targets, track_as_task=track_as_task,
+                                   require_empty_input=False, from_ui=True)
         finally:
             self.is_sending = False
 
+    def busy_panes(self, targets: list[PaneID]) -> list[PaneID]:
+        """到達確認中（実行中・キュー待ち）の配信か、回答待ちのタスクがあるペイン。
+        そこへ新しい送信の baseline を採ると前の回答が誤って帰属しうる。"""
+        return [pid for pid in targets
+                if self.deliveries.has_delivery(pid)
+                or self.tasks.first_pending_for(pid) is not None]
+
+    async def submit_send(self, text: str, targets: list[PaneID], *,
+                          track_as_task: bool, require_empty_input: bool,
+                          from_ui: bool, reject_busy: bool = False) -> SendSubmission:
+        """送信の共通入口（UI の一斉送信と制御 API）。
+
+        from_ui=False（制御 API）は一斉送信欄の本文・クリップボード退避・フォーカスに
+        触らない。reject_busy=True は busy_panes の判定と送信準備を同じ直列化区間で
+        行い、該当があれば PanesBusy を送出する（何も送らない）。"""
+        if self._send_setup_lock is None:
+            self._send_setup_lock = asyncio.Lock()
+        async with self._send_setup_lock:
+            if reject_busy:
+                busy = self.busy_panes(targets)
+                if busy:
+                    raise PanesBusy(busy)
+            return await self._run_broadcast(text, targets, track_as_task,
+                                             require_empty_input, from_ui)
+
     async def _run_broadcast(self, text: str, targets: list[PaneID],
-                             track_as_task: bool) -> None:
+                             track_as_task: bool, require_empty_input: bool,
+                             from_ui: bool) -> SendSubmission:
         record = None
         if track_as_task:
             # 送信前の直近応答を基準（baseline）として全ペイン分取り終えてから begin() する。
             # 先に begin() すると、取得途中の tick が baseline 未設定のエントリを
-            # 前回の回答で完了させてしまう。
-            baselines: dict[PaneID, Optional[str]] = {}
-            for pid in targets:
-                extraction = await self._pane_by_id(pid).extract_latest_response()
-                baselines[pid] = core_tasks.baseline_from_extraction(
-                    extraction.ok, extraction.text, extraction.reason)
+            # 前回の回答で完了させてしまう。抽出はペイン間で並行してよい。
+            extractions = await asyncio.gather(
+                *(self._pane_by_id(pid).extract_latest_response() for pid in targets))
+            baselines: dict[PaneID, Optional[str]] = {
+                pid: core_tasks.baseline_from_extraction(e.ok, e.text, e.reason)
+                for pid, e in zip(targets, extractions)}
             record = self.tasks.begin(text, targets)
             for entry in record.entries:
                 entry.baseline = baselines.get(entry.pane)
@@ -317,6 +383,7 @@ class Coordinator:
             "task_record_id": record.id if record is not None else None,
             "pending_first_injection": set(targets),
             "pre_injection_failure": False,
+            "from_ui": from_ui,
             "pending_finish": set(targets),
             # 各ペインの終端スナップショット。後から start された delivery で
             # deliveries[pane] が上書きされても集計に影響しないように保存する。
@@ -326,7 +393,9 @@ class Coordinator:
             pane = self._pane_by_id(pid)
             self.deliveries.start(pane, text,
                                   DeliveryOrigin.TASK if record is not None else DeliveryOrigin.BROADCAST,
-                                  require_empty_input=False, batch_id=batch_id)
+                                  require_empty_input=require_empty_input, batch_id=batch_id,
+                                  adopt_stale_input=from_ui)
+        return SendSubmission(batch_id, self._delivery_batches[batch_id], record)
 
     # ---- delivery の結果反映 ----
 
@@ -350,7 +419,8 @@ class Coordinator:
             wrote = result.ok or result.reason in ("send-not-executed", "send-not-confirmed")
             if not wrote:
                 batch["pre_injection_failure"] = True
-            if not batch["pending_first_injection"] and not batch["pre_injection_failure"]:
+            if (not batch["pending_first_injection"] and not batch["pre_injection_failure"]
+                    and batch.get("from_ui", True)):
                 # 送信したテキストと一致する本文だけを消す（M4、macOS 版と同じタイミング）
                 self.ui.clear_broadcast_text(batch["text"])
 
@@ -450,6 +520,7 @@ class Coordinator:
             return
         entry = next((e for e in record.entries if e.pane == pid), None)
         if entry is not None and entry.status == PaneTaskStatus.PENDING:
+            entry.delivery_assistant_count = snapshot.baseline_assistant_count
             if snapshot.last_sent_at is not None:
                 # 完了判定の基準は「実際に送信した時刻」（delivery の last_sent_at）。
                 # 終端判定時刻を入れると短い生成では生成観測がそれより前になり、
@@ -477,8 +548,13 @@ class Coordinator:
         self.stores.history_append(HistoryRecord.make_send(
             batch["targets"], batch["text"], outcomes))
         ok_count = sum(1 for o in outcomes if o.ok)
+        from_ui = batch.get("from_ui", True)
+        # 制御 API の送信はサマリだけ出し、ユーザーのクリップボード退避とフォーカスに触らない
+        prefix = "" if from_ui else "制御API: "
         if not failures:
-            self.ui.send_summary(f"到達 {ok_count}/{len(outcomes)}（全ペインに届きました）")
+            self.ui.send_summary(f"{prefix}到達 {ok_count}/{len(outcomes)}（全ペインに届きました）")
+            if not from_ui:
+                return
             self._clipboard_fallback_text = None
             self.ui.set_clipboard_fallback(None)
         else:
@@ -488,8 +564,10 @@ class Coordinator:
                 if pid in batch["finish_snapshots"]
                 and batch["finish_snapshots"][pid].phase == DeliveryPhase.UNDELIVERED)
             self.ui.send_summary(
-                f"到達 {ok_count}/{len(outcomes)}・未達 {len(failures)}"
+                f"{prefix}到達 {ok_count}/{len(outcomes)}・未達 {len(failures)}"
                 + (f"（{details}）" if details else ""))
+            if not from_ui:
+                return
             self._clipboard_fallback_text = batch["text"]
             self.ui.set_clipboard_fallback(batch["text"])
             self.ui.focus_pane(failures[0])
@@ -627,16 +705,52 @@ class Coordinator:
 
     # ---- タスク回収 ----
 
+    def _sent_pending_entry(self, pid: PaneID):
+        """そのペインの pending エントリのうち、送信済み（完了判定の対象）の最新のもの。
+        まだ送信していない後続タスクに前のタスクの回答を帰属させないため、
+        _process_pending_tasks と同じ completion_sent_at の条件で絞る。"""
+        delivery_running = self.deliveries.has_delivery(pid)
+        for record in self.tasks.records:
+            for entry in record.entries:
+                if (entry.pane == pid and entry.status == PaneTaskStatus.PENDING
+                        and core_tasks.completion_sent_at(
+                            entry.last_sent_at, record.sent_at, delivery_running) is not None):
+                    return record, entry
+        return None
+
+    def _panes_awaiting_answer(self) -> set[PaneID]:
+        """送信済み（delivery 終端済み）で回答待ちのエントリがあるペイン。"""
+        return {entry.pane for record in self.tasks.records for entry in record.entries
+                if entry.status == PaneTaskStatus.PENDING and entry.last_sent_at is not None
+                and not self.deliveries.has_delivery(entry.pane)}
+
+    async def _answer_is_new(self, pane: PaneController, entry, text: str,
+                             sent_text: str) -> bool:
+        """抽出した回答が送信前の baseline と異なるか。同じ文面でも、delivery が注入
+        直前に数えたアシスタント発言数から増えていれば新しい回答とみなす
+        （「OK」→「OK」のような同一の短い返答で回収が止まらないように）。"""
+        if text != entry.baseline:
+            return True
+        return await self._assistant_count_increased(pane, entry, sent_text)
+
+    async def _assistant_count_increased(self, pane: PaneController, entry,
+                                         sent_text: str) -> bool:
+        if entry.delivery_assistant_count is None:
+            return False
+        probe = await pane.probe_delivery(sent_text)
+        return (probe is not None and probe.ok
+                and probe.assistant_count > entry.delivery_assistant_count)
+
     async def _complete_task_entry(self, pane: PaneController) -> None:
-        record = self.tasks.first_pending_for(pane.config.id)
-        if record is None:
+        found = self._sent_pending_entry(pane.config.id)
+        if found is None:
             return
+        record, entry = found
         extraction = await pane.extract_latest_response()
         # 抽出の一時的失敗は failed に確定しない（pending のままポーリングに委ねる）
         if not extraction.ok or not extraction.text:
             return
-        entry = next((e for e in record.entries if e.pane == pane.config.id), None)
-        if entry is not None and entry.baseline == extraction.text:
+        if not await self._answer_is_new(pane, entry, extraction.text, record.text):
             return
         self._mark_task_answer(record, pane, extraction.text)
 
@@ -667,14 +781,21 @@ class Coordinator:
                         sent_at, now):
                     extraction = await pane.extract_latest_response()
                     if (extraction.ok and extraction.text
-                            and extraction.text != entry.baseline):
+                            and await self._answer_is_new(pane, entry, extraction.text,
+                                                          record.text)):
                         self._mark_task_answer(record, pane, extraction.text)
                 elif core_tasks.fallback_timing_satisfied(
                         pane.state, pane.idle_since, sent_at, now):
                     extraction = await pane.extract_latest_response()
+                    # 生成を観測できない短い返答が前回と同じ文面（「OK」→「OK」）でも、
+                    # アシスタント発言数が増えていれば回収する（エコーは除く）
                     if (extraction.ok and extraction.text
-                            and core_tasks.fallback_answer_acceptable(
-                                extraction.text, entry.baseline, record.text)):
+                            and (core_tasks.fallback_answer_acceptable(
+                                     extraction.text, entry.baseline, record.text)
+                                 or (core_tasks.fallback_repeat_answer_acceptable(
+                                         extraction.text, entry.baseline, record.text)
+                                     and await self._assistant_count_increased(
+                                         pane, entry, record.text)))):
                         self._mark_task_answer(record, pane, extraction.text,
                                                 via_fallback=True)
 

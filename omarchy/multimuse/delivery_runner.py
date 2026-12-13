@@ -52,12 +52,14 @@ class DeliveryRunner:
     # ---- 起動 ----
 
     def start(self, pane: PaneController, text: str, origin: DeliveryOrigin,
-              require_empty_input: bool, batch_id: Optional[str] = None) -> str:
+              require_empty_input: bool, batch_id: Optional[str] = None,
+              adopt_stale_input: bool = True) -> str:
         """delivery を登録し、ペインが空いていれば直ちに実行する。空いていなければ FIFO に積む。"""
         self._panes[pane.config.id] = pane
         delivery = Delivery(pane=pane.config.id, origin=origin, text=text,
                             require_empty_input=require_empty_input,
-                            started_at=time.monotonic(), timing=self._timing)
+                            started_at=time.monotonic(), timing=self._timing,
+                            adopt_stale_input=adopt_stale_input)
         delivery.batch_id = batch_id
         self._active[delivery.id] = delivery
         if self._running_pane.get(pane.config.id) is None:

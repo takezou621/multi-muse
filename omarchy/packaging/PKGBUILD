@@ -29,9 +29,12 @@ package() {
   find "$pkgdir$_share" -name '__pycache__' -type d -prune -exec rm -rf {} +
   # ランチャーにインストール先を埋め込む（/usr/bin/.. には multimuse/ がないため）
   install -dm755 "$pkgdir/usr/bin"
-  sed "s|@MULTIMUSE_INSTALLED_HOME@|$_share|" "$_omarchy/bin/multimuse" \
-    > "$pkgdir/usr/bin/multimuse"
-  chmod 755 "$pkgdir/usr/bin/multimuse"
+  # multimuse-ctl（制御 CLI）も同じ方法で置く
+  for _launcher in multimuse multimuse-ctl; do
+    sed "s|@MULTIMUSE_INSTALLED_HOME@|$_share|" "$_omarchy/bin/$_launcher" \
+      > "$pkgdir/usr/bin/$_launcher"
+    chmod 755 "$pkgdir/usr/bin/$_launcher"
+  done
   install -Dm644 "$_omarchy/packaging/multimuse.desktop" \
     "$pkgdir/usr/share/applications/multimuse.desktop"
 }

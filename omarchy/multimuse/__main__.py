@@ -128,6 +128,7 @@ def run_gui(loop, paths, test_mode: bool) -> int:
     install_excepthooks(default_manager(paths.crash_reports_dir, __version__))
 
     app, holder, _stores = build_app(loop, paths, test_mode=test_mode)
+    stop_control = start_control_server(app, holder, loop, paths)
 
     def on_sigterm(_signum, _frame) -> None:
         import gi
@@ -137,7 +138,65 @@ def run_gui(loop, paths, test_mode: bool) -> int:
 
     signal.signal(signal.SIGTERM, on_sigterm)
     signal.signal(signal.SIGINT, on_sigterm)
-    return app.run(None)
+    try:
+        return app.run(None)
+    finally:
+        stop_control()
+
+
+def start_control_server(app, holder, loop, paths):
+    """ウィンドウ（Coordinator）ができたら制御 API の Unix ソケットを開く。
+    返り値は停止関数（冪等）。app の shutdown でもソケットとトークンを消す。
+    開けなくてもアプリ本体は動かす。"""
+    from .control.server import ControlServer
+    from .control.service import ControlService
+    from .paths import resolve_control_paths
+
+    servers: list[ControlServer] = []
+    relays: list = []
+
+    async def start(server: ControlServer) -> None:
+        try:
+            started = await server.start()
+        except Exception as e:
+            print(f"control: 制御 API を開始できません（アプリは継続）: {e!r}", file=sys.stderr)
+            return
+        # any-to-any 中継は制御ソケットを取れた（= 唯一の稼働インスタンス）ときだけ動かす
+        if started and server in servers:
+            try:
+                from .control.relay_worker import start_relay
+                handle = start_relay(server.service, paths.state,
+                                     test_override=paths.test_override)
+            except Exception as e:
+                print(f"relay: 中継を開始できません（アプリは継続）: {e!r}", file=sys.stderr)
+                return
+            if handle is not None:
+                relays.append(handle)
+
+    def on_activate(_app) -> None:
+        # build_app の activate（ウィンドウ作成）の後に走る。再 activate では開き直さない
+        if holder.get("window") is None or servers:
+            return
+        try:
+            server = ControlServer(resolve_control_paths(), ControlService(
+                holder["window"].coordinator, profile=paths.profile))
+        except (Exception, SystemExit) as e:   # パス解決の SystemExit でもアプリは止めない
+            print(f"control: 制御 API を開始できません（アプリは継続）: {e!r}", file=sys.stderr)
+            return
+        servers.append(server)
+        loop.create_task(start(server))
+
+    def stop() -> None:
+        while relays:
+            worker, task = relays.pop()
+            worker.stop()   # 処理中の中継要求も止める
+            task.cancel()
+        while servers:
+            servers.pop().stop()
+
+    app.connect("activate", on_activate)
+    app.connect("shutdown", lambda _app: stop())
+    return stop
 
 
 def run_smoke(loop, paths, seconds: float) -> int:

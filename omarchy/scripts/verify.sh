@@ -36,7 +36,7 @@ python3 -m unittest discover -s tests -v 2>&1 | tail -5
 check ${PIPESTATUS[0]} "unittest"
 
 step "2b. シェルスクリプト構文（launcher / install-local / verify）"
-sh -n bin/multimuse && bash -n packaging/install-local.sh && bash -n scripts/verify.sh
+sh -n bin/multimuse && sh -n bin/multimuse-ctl && bash -n packaging/install-local.sh && bash -n scripts/verify.sh
 check $? "shell syntax"
 
 step "3. テスト用データディレクトリ作成"
@@ -63,6 +63,23 @@ esac
 check $? "installed launcher --version（インストール先から読み込むこと）"
 if grep -q '@MULTIMUSE_INSTALLED_HOME@' "$INSTALL_ROOT/bin/multimuse"; then
   echo "!! ランチャーにインストール先が埋め込まれていません"; FAIL=1
+fi
+# 制御 CLI: インストール先から読み込めること・アプリ未起動なら終了コード 3（接続不能）
+CTL_OUT="$(cd / && env -u PYTHONPATH -u MULTIMUSE_HOME MULTIMUSE_CONTROL_DIR="$WORK/no-app" \
+  "$INSTALL_ROOT/bin/multimuse-ctl" status 2>/dev/null)"
+CTL_RC=$?
+echo "multimuse-ctl status（アプリ未起動）: exit=$CTL_RC"
+[ "$CTL_RC" -eq 3 ] && printf '%s' "$CTL_OUT" | python3 -c 'import json,sys; assert json.load(sys.stdin)["exit_code"] == 3'
+check $? "installed multimuse-ctl（未起動で終了コード 3 と JSON）"
+# relay はローカルソケットを使わない: gh が無ければ GitHub に触れず終了コード 3（GH_MISSING）
+RELAY_OUT="$(cd / && env -u PYTHONPATH -u MULTIMUSE_HOME MULTIMUSE_GH_BIN="$WORK/no-gh" \
+  "$INSTALL_ROOT/bin/multimuse-ctl" relay send --from 2 --to 3 'verify' 2>/dev/null)"
+RELAY_RC=$?
+echo "multimuse-ctl relay send（gh なし）: exit=$RELAY_RC"
+[ "$RELAY_RC" -eq 3 ] && printf '%s' "$RELAY_OUT" | python3 -c 'import json,sys; assert json.load(sys.stdin)["error"]["code"] == "GH_MISSING"'
+check $? "installed multimuse-ctl relay（gh なしで終了コード 3 と JSON）"
+if grep -q '@MULTIMUSE_INSTALLED_HOME@' "$INSTALL_ROOT/bin/multimuse-ctl"; then
+  echo "!! multimuse-ctl にインストール先が埋め込まれていません"; FAIL=1
 fi
 if [ "${1:-}" = "--with-smoke" ]; then
   WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \

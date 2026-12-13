@@ -61,8 +61,8 @@ sudo pacman -S --needed gst-plugins-base gst-plugins-good gst-plugins-bad
 ### ローカルインストール（~/.local へ）
 
 ```bash
-omarchy/packaging/install-local.sh      # ~/.local/share/multimuse-app + ~/.local/bin/multimuse + .desktop
-(cd omarchy/packaging && makepkg -si)   # PKGBUILD: /usr/share/multimuse + /usr/bin/multimuse
+omarchy/packaging/install-local.sh      # ~/.local/share/multimuse-app + ~/.local/bin/multimuse(-ctl) + .desktop
+(cd omarchy/packaging && makepkg -si)   # PKGBUILD: /usr/share/multimuse + /usr/bin/multimuse(-ctl)
 ```
 
 - インストールされたランチャーには、インストール時にパッケージの実パスが埋め込まれる
@@ -186,6 +186,217 @@ sudo pacman -S --needed gst-plugins-good gst-plugins-base gst-plugins-bad
 - 検証用: `MULTIMUSE_GH_BIN=/path/to/mock-gh` で gh の場所を差し替えられる
   （実 Issue を作らずに送信経路を試せる）。
 
+## 自動制御（multimuse-ctl）
+
+起動中の multi-muse を、同じ PC 上のコマンドで操作するためのローカル制御 API と CLI。
+SSH でその PC にログインして `multimuse-ctl` を実行すれば、ブロードキャストバーを
+手で操作せずに、送信・到達確認・反応開始時刻・返信テキストの回収まで完結する。
+
+### 一回だけ行うセットアップ
+
+1. リポジトリを最新にする: `cd ~/dev/multi-muse && git pull`
+2. 入れ直す: `omarchy/packaging/install-local.sh`（または
+   `cd omarchy/packaging && makepkg -si`）。`multimuse` と一緒に `multimuse-ctl` が
+   `~/.local/bin/`（PKGBUILD なら `/usr/bin/`）に置かれる。
+3. GUI セッションで `multimuse` を起動し、使うペインにログインしておく
+   （ログイン状態は再起動後も残る）。起動のたびに制御ソケットとトークンが自動で作られる。
+4. 制御する側から、この PC の**同じ OS ユーザー**へ SSH できること
+   （例: `ssh evo 'multimuse-ctl status'` が通ること）。
+   非対話 SSH で `~/.local/bin` が PATH に無い場合はフルパス
+   `~/.local/bin/multimuse-ctl` で呼ぶ。
+
+ローカルの `multimuse-ctl status / send / wait / result` に `gh auth login` は不要
+（gh は異常レポートの送信と、下記の any-to-any 中継だけに使う）。
+
+以後は毎回の手作業はいらない。アプリが起動していれば、SSH 越しのコマンドだけで
+送信から返信回収まで済む。
+
+### 使用例
+
+```bash
+multimuse-ctl status                                   # 各ペインのログイン・生成中・入力待ち
+multimuse-ctl send --to 2,3,4 '進捗を1行で報告してください' --wait 60
+printf '%s' "$MSG" | multimuse-ctl send --to 2,3,4 --stdin --wait 60   # 改行・引用符を含む文
+multimuse-ctl send --to 2 '...' --wait 30 --wait-for delivery          # 到達（反応開始）まで
+multimuse-ctl send --to 2 '...'                        # 受理だけ返す（job_id を後で wait）
+multimuse-ctl wait <job_id> --timeout 60               # 再送せずに結果だけ待ち直す
+multimuse-ctl result [<job_id>]                        # 現在の結果（省略時は直近のジョブ）
+# 別の PC から 1 分以内の相互応答を機械的に検証する例
+ssh evo 'multimuse-ctl send --to 2,3,4 "OKとだけ返答して" --wait 60' > result.json; echo "exit=$?"
+jq '.data.panes[] | {pane, phase, reacted_at, reply_text, delivery_issue}' result.json
+```
+
+標準出力は常に JSON 1 個（`{"ok", "exit_code", "data" | "error"}`）。補助メッセージは
+標準エラーに出す。`data.panes["2"]` には次が入る。
+
+| キー | 内容 |
+|---|---|
+| `phase` | `delivering` / `awaiting_reply`（届いて反応あり・返信待ち）/ `replied` / `undelivered` / `failed` / `reply_timeout` |
+| `delivered`, `delivery_issue`, `delivery_issue_jp` | 到達したか、未達の理由（`draftPresent` `loggedOut` `offChat` `noReaction` など） |
+| `sent_at`, `appeared_at`, `reacted_at`, `reaction_kind` | 送信・会話への表示・反応開始の時刻、反応の種類（`generating` など） |
+| `replied_at`, `reply_text` | 返信を回収した時刻と最新の返信テキスト |
+| `attempts`, `resubmits`, `duplicate_suspected` | 注入回数・再送クリック回数・二重送信の疑い |
+
+### 終了コード
+
+| コード | 意味 |
+|---:|---|
+| 0 | 成功（`--wait` 時は全宛先が目標に到達。目標は既定で返信回収、`--wait-for delivery` なら到達） |
+| 1 | 内部エラー |
+| 2 | 引数・要求の誤り（ペイン番号が 1〜4 以外、空の送信文、存在しない job_id など） |
+| 3 | 接続できない（アプリが起動していない・別ユーザーで実行している） |
+| 4 | 認証失敗（トークンが読めない・一致しない、接続元 UID がアプリと違う） |
+| 5 | 送信を拒否した（宛先に到達確認中の配信か返信待ちのタスクがある。何も送っていない） |
+| 10 | 一部だけ目標に到達（残りは未達・失敗・待機時間切れ） |
+| 11 | 1 件も到達せず、全宛先が未達・失敗で確定 |
+| 12 | 1 件も到達しないまま `--wait` の時間切れ（`wait <job_id>` で待ち直せる） |
+
+未達は到達確認の期限（55 秒）で必ず理由付きで確定する。`--wait 60` なら、届かない宛先も
+時間切れ（12）ではなく未達（10 / 11）として返る。
+
+### 動き（既存機能との関係）
+
+- 送信は UI の一斉送信と同じ経路（注入 → 到達確認ループ → タスク回収）を使う。
+  独自の注入経路は無い。到達確認の再注入規則（表示済みなら再注入しない等）もそのまま。
+- **下書き保護**: 入力欄が空でないペインには注入しない（`draftPresent` で未達）。
+  下書きが送信文と同じ文字列を含んでいても、自分で注入する前に送信ボタンを押すことはない。
+- **ホスト制限**: muse.ai 以外を表示中のペインには注入しない（`offChat` で未達）。
+- **二重送信防止**: 宛先ペインに到達確認中の配信や返信待ちのタスクがあれば、
+  送信せずに終了コード 5（`PANE_BUSY`、`details.active_job_ids` 付き）を返す。
+  `--wait` が時間切れになっても送り直さず、`wait <job_id>` で結果だけ待つ。
+- **UI を奪わない**: API の送信はブロードキャストバーの入力文・クリップボード退避・
+  フォーカスに触らない（ラベルバーの状態表示・履歴・送信サマリは更新する）。
+- 返信は既存のタスク回収と同じ判定で回収する（送信後の生成を観測し、入力待ちが
+  4 秒続いたら確定）。前回と同じ文面の返信（例: OK → OK）も、アシスタント発言の
+  件数が増えていれば新しい返信として回収する。返信待ちのペインは毎秒状態を確認する。
+
+### セキュリティ
+
+ネットワークポートは開かない（LAN から叩ける経路は無い）。認証は三層。
+
+1. ディレクトリ 0700、ソケット・トークン・ロックは 0600。
+2. 接続元の UID がアプリと同じか（`SO_PEERCRED`）。違えば有効なトークンでも拒否する。
+3. 起動ごとに作り直す 256 bit トークン（`control.token`）の一致。すべての操作に必要。
+
+置き場所は `$XDG_RUNTIME_DIR/multimuse/`。非対話 SSH で `XDG_RUNTIME_DIR` が
+無い場合も同じ `/run/user/<uid>/multimuse/` に解決する（どちらも無ければ
+`$XDG_STATE_HOME/multimuse/run/`）。`MULTIMUSE_PROFILE` が既定以外なら `p-<名前>/` に分かれ、
+`MULTIMUSE_DATA_DIR` 指定時は `<そのディレクトリ>/runtime/`、`MULTIMUSE_CONTROL_DIR` で
+明示指定もできる。前回が異常終了でソケットが残っていても、次の起動で自動的に作り直す
+（`control.lock` の flock で、稼働中の別インスタンスのソケットは消さない）。
+
+### プロトコル（macOS 版と共有する仕様）
+
+AF_UNIX のストリームソケットに UTF-8 の JSON を 1 行ずつ送る（1 行の上限 1 MiB）。
+1 本の接続で複数の要求を順に送れる。
+
+```
+→ {"v":1,"id":"1","token":"<control.token の中身>","op":"send","params":{"to":[2,3],"text":"..."}}
+← {"v":1,"id":"1","ok":true,"data":{"job_id":"...","status":"running","panes":{...}}}
+← {"v":1,"id":"1","ok":false,"error":{"code":"PANE_BUSY","message":"...","details":{...}}}
+```
+
+| op | params | data |
+|---|---|---|
+| `ping` | なし | `app_version`, `protocol_version`, `pid`, `profile`, `platform` |
+| `status` | `panes`（省略で全部）, `refresh`（既定 true） | `panes[n]`: `state`, `logged_in`（不明は null）, `generating`, `on_muse_host`, `draft_present`, `busy`, `ready_to_send`, `active_job_id` ほか |
+| `send` | `to`（1〜4 の配列）, `text` | ジョブのスナップショット（即時に返す） |
+| `wait` | `job_id`, `timeout`（0〜600 秒）, `until`（`reply` / `delivery`） | スナップショット + `wait_timed_out` |
+| `result` | `job_id` または `latest: true` | スナップショット |
+
+エラーコード: `UNAUTHORIZED` `BAD_REQUEST` `UNKNOWN_OP` `JOB_NOT_FOUND` `PANE_BUSY`
+`INTERNAL_ERROR`。ジョブは直近 100 件をアプリのメモリに保持する（再起動で消える）。
+
+### any-to-any 中継（`multimuse-ctl relay`）
+
+1号〜4号の**どの Muse からでも**、他の任意の号へ送って、到達・反応開始・返信を
+送信元が受け取れる。SSH は使わない。GitHub の private リポジトリ
+`takezou621/muse-coord`（全 Muse が既に協調チャネルとして使っているもの）の
+**専用 Issue をキュー**にし、oma の multi-muse がそれを約 5 秒ごとに読んで、
+宛先ペインへ通常の送信と同じ経路で届ける。ユーザーは oma の 2×2 画面で、
+4 者に届いた中継文（`[2号から] …`）とその反応をそのまま見られる。
+
+```bash
+# 2号の VM 上で（3号と4号へ。返信を最大 60 秒待つ）
+multimuse-ctl relay send --from 2 --to 3,4 --wait 60 '進捗を1行で教えてください'
+printf '%s' "$MSG" | multimuse-ctl relay send --from 4 --to 1 --stdin --wait 60
+multimuse-ctl relay result <relay_id>     # 結果コメントを後から探す（直近 60 分）
+```
+
+流れ:
+
+1. 送信側 CLI が専用 Issue に要求コメントを投稿する
+   （```` ```multimuse-relay ```` のフェンスに `{"v":1,"id","from","to","text","wait"}` の JSON）。
+2. oma のアプリが差分取得（`since`）で要求を見つけ、検証して（`from`/`to` は 1〜4、
+   本文 4000 字まで、`wait` 5〜600 秒、結果マーカーは無視）、`id` を処理済みとして
+   状態ファイルに記録してから、宛先ペインへ `[<from>号から] <本文>` を送る
+   （注入 → 到達確認ループ → タスク回収。下書き保護・ホスト制限・二重送信防止もローカル送信と同じ）。
+3. 全宛先の返信がそろうか `wait` 秒が経つと、アプリが結果コメント
+   （```` ```multimuse-result ```` に宛先ごとの `phase` / `delivered` / `reacted_at` /
+   `reply` / `undelivered_reason` / `elapsed_ms` など）を投稿する。
+4. 送信側 CLI はそれを見つけて JSON で出力し、終了する。返信は結果コメント経由で
+   送信元に戻る（送信元のペインへは注入しない）。
+
+- 送信者自身を宛先に含めた場合は宛先から除く。自分宛てだけ（`--from 2 --to 2`）はエラー（2）。
+- 宛先が別件の到達確認中・返信待ちのときは、`wait` の範囲で 2 秒ごとに送り直しを試み、
+  空かなければそのペインは `busy_rejected`（何も送っていない）。
+- 同じ `id` の要求は二度処理しない（状態ファイルと、スレッド上の結果コメントの両方で判定）。
+  作成から `wait + 90` 秒を過ぎた要求（送信側が待つのをやめた後）も処理しない。
+- 送信側の標準出力・終了コードはローカルの `send --wait`（`--wait-for reply`）と同じ体系:
+  0 全員返信 / 10 一部 / 11 返信 0 で全宛先が未達・失敗 / 12 結果が来ない・返信 0 のまま
+  時間切れ / 5 全宛先が busy / 1 受信側の内部エラー（結果の `status` が `error`）/
+  2 引数の誤り / 3 gh が無い・キュー Issue が無い・GitHubにつながらない / 4 gh が未認証。
+  `data` には結果に加え `relay_id` `repo` `issue` `wait_timed_out` が入る
+  （`relay send` は投稿した要求コメントの `comment_url` も。`relay result` には無い）。
+- 返信（`reply`）は 1 ペイン 12000 字で切る。結果コメント全体が GitHub の上限（65536 字）を
+  超えそうなとき（長文の返信が複数・改行や引用符が多い）は、全ペインの返信の上限を半分ずつ下げて
+  必ず 1 件のコメントに収める（切った返信の末尾に「…（N 字省略）」）。
+
+#### 一回だけ行う前提（以後、毎回の手作業は不要）
+
+oma（アプリを動かす PC）側:
+
+1. multi-muse を起動しておく（制御ソケットを取れた唯一のインスタンスだけが中継を動かす）。
+2. `gh auth login` 済みで、`takezou621/muse-coord` に書き込めること（oma は実測で
+   takezou621 として認証済み）。専用 Issue「`multimuse relay queue`」は、無ければ
+   アプリが初回に自動作成し、番号を `$XDG_STATE_HOME/multimuse/relay-state.json`
+   （0600）にキャッシュする。閉じた Issue は使わない（送信側・受信側とも open な Issue だけを
+   探し、受信側はキャッシュした Issue が open かを起動時と 5 分ごとに確かめる）。
+
+各 Muse（1号〜4号の VM）側:
+
+1. `gh auth login` 済みで `takezou621/muse-coord` を読み書きできること
+   （全 Muse は同じ takezou621 を共有しているので、既存の muse-coord 運用ができていれば満たす）。
+2. `python3`（3.9 以上・標準ライブラリのみ）と `multimuse-ctl` を置く。GUI・gi・アプリ本体は不要:
+   ```bash
+   gh repo clone takezou621/multi-muse ~/multi-muse   # 既にあれば git -C ~/multi-muse pull
+   ~/multi-muse/omarchy/bin/multimuse-ctl relay send --from 2 --to 3 --wait 60 'テスト'
+   ```
+   （`bin/multimuse-ctl` はリポジトリから直接起動できる。`ln -s` で PATH に置いてもよい。
+   macOS の VM でもこの CLI は動く）
+
+到達経路の整理: 1号は踏み台経由の `ssh oma` で oma 上の `multimuse-ctl send` も使える
+（実測済み）。2〜4号から oma への SSH 経路は未確認だが、relay は GitHub だけを経由する
+ので SSH は不要。
+
+設定（環境変数）:
+
+| 変数 | 意味 |
+|---|---|
+| `MULTIMUSE_RELAY=0` | アプリ側の中継を無効にする（`MULTIMUSE_DATA_DIR` のテスト用起動では、実キューを消費しないよう `MULTIMUSE_RELAY=1` を明示したときだけ有効） |
+| `MULTIMUSE_RELAY_ISSUE=<番号>` | キューの Issue を明示する（検索・自動作成をしない。送信側は `--issue` でも可） |
+| `MULTIMUSE_RELAY_REPO=<owner/repo>` | キューのリポジトリ（既定 `takezou621/muse-coord`。送信側は `--repo` でも可） |
+| `MULTIMUSE_GH_BIN` | gh の場所（既定は PATH。検証でモックを差し込む用） |
+
+障害時: gh が無ければアプリは中継だけを無効にしてログに残す。未認証・API の失敗・
+レート制限はログに 1 回出して、間隔を倍々に（最大 5 分）広げながら再試行する。
+どの場合も制御 API とアプリ本体は止めない。資格情報はアプリにもリポジトリにも置かず、
+gh の認証をそのまま使う。API 消費はポーリング 1 回 = 1 リクエスト（約 720 回/時。
+認証済みの上限 5000 回/時の範囲内）。
+
+セキュリティ上の前提: muse-coord に書き込める人（= takezou621 の資格情報を持つ者）は
+誰でも 4 ペインへ文を送れる。送られるのはチャットの本文だけで、oma 上でコマンドは実行しない。
+
 ## 機能（macOS 版との対応）
 
 - **一斉送信（下部バー）**: テキスト → 対象ペインのチャット入力欄へ JS 注入 → 送信ボタン
@@ -265,9 +476,14 @@ omarchy/scripts/verify.sh [--with-smoke]
 3. 単体テスト（状態マッピング・ナッジ・タスク判定・リンクポリシー・抽出正規化・
 履歴・到達確認（Swift と共有のシナリオ表）・定型文・ダウンロード命名・クォーラム・
 リレー帳簿・パスガード・生成物検査・静的検査・coordinator の tick/プローブ/ナッジ/
-watchdog・ダウンロード失敗/URI デコード） + シェル構文検査 →
+watchdog・ダウンロード失敗/URI デコード・制御 API（実ソケット + 模擬ペインで
+send→反応→返信、未達、認証失敗、status、CLI 終了コード）・any-to-any 中継（模擬 GitHub +
+模擬ペインで投函→注入→結果コメント→送信側回収、重複・不正マーカー・期限切れ・Issue の
+ローテーション・gh 失敗））+ シェル構文検査 →
 3b. インストール検証（`install-local.sh` を一時ディレクトリへ配置し、リポジトリ外の cwd・
-PYTHONPATH なしで `--version` がインストール先のパッケージを読むこと。`--with-smoke` 時は
+PYTHONPATH なしで `--version` がインストール先のパッケージを読むこと、
+`multimuse-ctl` がアプリ未起動で終了コード 3 と JSON を返すこと、`multimuse-ctl relay send` が
+gh なしで GitHub に触れず終了コード 3（`GH_MISSING`）と JSON を返すこと。`--with-smoke` 時は
 インストール結果でもスモーク） →
 4. モック JS セルフテスト（L2: 実 WebKitGTK + OffscreenWindow。注入→クリア確認→抽出、
 host 制限拒否、send-not-confirmed / input-not-empty / JS 不整合の負例、delivery probe と
@@ -331,6 +547,24 @@ base_uri で正規に通す。
   実証済み）があるため 3.16 でも壊れない見込みだが、gi.events の互換は上流（PyGObject）次第。
 - **クォーラム比較は文字列類似度の目安**であり、意味の一致を測らない。
 - メモリ: ペインあたり 300〜600MB 見込み（WebKit プロセス群）。実測は今後の課題。
+- **制御 API（multimuse-ctl）は実 WebKitGTK 上では未検証**。ソケット・認証・送信→
+  反応→返信回収・未達・終了コードは、実ソケット + 実 Coordinator / 到達確認ループ +
+  模擬ペインの単体テスト（gi 不要）で検証済み。実機（EVO）では GLib 統合ループ上で
+  `asyncio.start_unix_server` が動くこと、実 muse.ai DOM で返信が回収できることを確認する。
+  GLib ループで不具合が出た場合は、トランスポート（`control/server.py`）だけを
+  デーモンスレッド + `asyncio.run_coroutine_threadsafe` に差し替える（操作の層は変えない）。
+- **any-to-any 中継（relay）は実 GitHub・実機では未検証**。投函 → ポーリング検知 →
+  注入 → 結果投稿 → 送信側回収、重複 id・不正マーカー・期限切れの無視、gh 失敗時の継続は、
+  メモリ上の模擬 GitHub と模擬ペインのテストで検証済み。残課題:
+  (1) 結果コメントは 1 要求につき 1 回で、`wait` を過ぎてから届いた返信は送信元に戻らない。
+  (2) 処理中にアプリを終了すると、その要求の結果は投稿されない（送信側は 12 で終わる。
+  再注入はしない）。(3) キュー Issue のコメントは増え続ける（ポーリングは `since` で差分のみ
+  取るので速度は落ちないが、数千件を超えたら Issue を閉じる運用が要る。閉じるだけでよく、
+  受信側は 5 分以内（アプリ再起動なら即時）に気づいて新しい Issue を作る。切り替えの前に
+  読んだ要求の結果は元の Issue に返す。切り替わるまでの間に送信側が投稿しようとすると
+  `RELAY_QUEUE_NOT_FOUND`（3）になるので、少し待って再送する）。(4) oma と GitHub の
+  時計のずれが大きいと期限切れ判定がずれる（猶予 90 秒）。(5) macOS 版アプリ側の relay
+  受信は未実装（送信側 CLI は macOS でも動く）。
 
 ## AppImage 単体配布について
 
@@ -354,6 +588,7 @@ base_uri で正規に通す。
 omarchy/
   README.md                     この文書
   bin/multimuse                 launcher（PYTHONPATH + env 既定）
+  bin/multimuse-ctl             制御 CLI の launcher
   multimuse/
     __main__.py                 argparse / asyncio-GLib 統合 / Gtk.Application
     paths.py                    XDG 解決 + テストガード
@@ -371,6 +606,10 @@ omarchy/
       popups.py                 related_view ポップアップ・OAuth 自動クローズ・外部リンク
       downloads.py              ユニーク命名・履歴・通知
     coordinator.py              1 秒 tick・一斉送信・ナッジ・リレー・タスクの統括
+    control/                    制御 API（protocol / service / Unix ソケット server）と
+                                any-to-any 中継（relay_wire: GitHub Issue の通信路・
+                                relay_worker: アプリ内の受信ワーカー）
+    ctl.py                      multimuse-ctl 本体（標準ライブラリのみ）
     crash_reports.py            異常レポートの保存・送信（gh CLI・抑制・除外）
     stores.py                   presets/settings/history 永続化（原子的書込）
     notify.py                   notify-send 非ブロッキング

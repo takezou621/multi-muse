@@ -13,8 +13,11 @@
 from __future__ import annotations
 
 import os
+import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping, Optional
 
 APP_NAME = "multimuse"
 
@@ -170,3 +173,101 @@ def guard_output_path(path: Path) -> Path:
         if _contains(r, target):
             raise SystemExit(f"出力先が実データ既定パス配下です: {target} (in {r})")
     return target
+
+
+# ---- 制御 API（multimuse-ctl）のランタイムディレクトリ ----
+#
+# GUI プロセスと、SSH 経由で実行した multimuse-ctl が必ず同じパスに解決すること。
+# 環境変数の有無（SSH の非対話シェルでは XDG_RUNTIME_DIR が無いことがある）で
+# 食い違わないよう、/run/user/<uid> を明示的なフォールバックにする。
+
+CONTROL_DIR_ENV = "MULTIMUSE_CONTROL_DIR"
+# AF_UNIX の sun_path 上限（Linux 108 / macOS 104 バイト）に余裕を持たせた値
+MAX_SOCKET_PATH_BYTES = 100
+
+
+@dataclass(frozen=True)
+class ControlPaths:
+    dir: Path
+
+    @property
+    def socket(self) -> Path:
+        return self.dir / "control.sock"
+
+    @property
+    def token(self) -> Path:
+        return self.dir / "control.token"
+
+    @property
+    def lock(self) -> Path:
+        return self.dir / "control.lock"
+
+
+def _owned_dir(path: Path, uid: int) -> bool:
+    """symlink でない・自分が所有するディレクトリか。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid
+
+
+def resolve_control_paths(env: Optional[Mapping[str, str]] = None,
+                          uid: Optional[int] = None,
+                          platform: Optional[str] = None,
+                          home: Optional[Path] = None) -> ControlPaths:
+    """制御ソケット・トークン・ロックの置き場を決める（作成はしない）。
+
+    優先順: MULTIMUSE_CONTROL_DIR → MULTIMUSE_DATA_DIR/runtime（テスト分離）→
+    macOS: ~/Library/Application Support/MultiMuse/run →
+    Linux: $XDG_RUNTIME_DIR → /run/user/<uid> → $XDG_STATE_HOME/multimuse/run。
+    既定以外の MULTIMUSE_PROFILE は p-<name> のサブディレクトリに分ける。"""
+    env = os.environ if env is None else env
+    uid = os.getuid() if uid is None else uid
+    platform = sys.platform if platform is None else platform
+    home = Path.home() if home is None else home
+
+    explicit = env.get(CONTROL_DIR_ENV, "")
+    if explicit:
+        if not explicit.startswith("/"):
+            raise SystemExit(f"{CONTROL_DIR_ENV} は絶対パスで指定してください")
+        return ControlPaths(Path(explicit))
+    override = env.get("MULTIMUSE_DATA_DIR", "")
+    profile = env.get("MULTIMUSE_PROFILE", "default")
+    if override:
+        base = Path(override).expanduser()
+        if not base.is_absolute():
+            raise SystemExit("MULTIMUSE_DATA_DIR は絶対パスで指定してください")
+        base = base / "runtime"
+    elif platform == "darwin":
+        base = home / "Library" / "Application Support" / "MultiMuse" / "run"
+    else:
+        xdg_runtime = env.get("XDG_RUNTIME_DIR", "")
+        if xdg_runtime.startswith("/") and _owned_dir(Path(xdg_runtime), uid):
+            base = Path(xdg_runtime) / APP_NAME
+        elif _owned_dir(Path(f"/run/user/{uid}"), uid):
+            base = Path(f"/run/user/{uid}") / APP_NAME
+        else:
+            state = env.get("XDG_STATE_HOME", "")
+            state_base = Path(state) if state.startswith("/") else home / ".local" / "state"
+            base = state_base / APP_NAME / "run"
+    if profile and profile != "default":
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in profile)[:32]
+        base = base / f"p-{safe}"
+    return ControlPaths(base)
+
+
+def ensure_control_dir(paths: ControlPaths) -> None:
+    """ディレクトリを 0700 で用意する。symlink・他人所有・長すぎるパスは拒否（OSError）。"""
+    if len(os.fsencode(str(paths.socket))) > MAX_SOCKET_PATH_BYTES:
+        raise OSError(f"制御ソケットのパスが長すぎます（{MAX_SOCKET_PATH_BYTES} バイト超）: "
+                      f"{paths.socket}")
+    paths.dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        paths.dir.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    if not _owned_dir(paths.dir, os.getuid()):
+        raise OSError(f"制御ディレクトリが自分所有のディレクトリではありません"
+                      f"（symlink 等）: {paths.dir}")
+    os.chmod(paths.dir, 0o700)

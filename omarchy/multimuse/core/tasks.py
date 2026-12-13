@@ -41,6 +41,9 @@ class TaskEntry:
     # fallback_timing_satisfied）の「送信以降」の基準にする。送信していない
     # （delivery が待機中・進行中）は None で、そのエントリは完了判定から外す。
     last_sent_at: Optional[datetime] = None
+    # delivery が最初の注入直前に数えたアシスタント発言数。前回と同じ文面の返答
+    # （「OK」→「OK」）でも、発言数が増えていれば新しい回答として回収するのに使う。
+    delivery_assistant_count: Optional[int] = None
 
 
 @dataclass
@@ -142,6 +145,19 @@ def fallback_answer_acceptable(extracted: Optional[str], baseline: Optional[str]
     return len(residual) > FALLBACK_ECHO_RESIDUAL_MAX_LENGTH
 
 
+def fallback_repeat_answer_acceptable(extracted: Optional[str], baseline: Optional[str],
+                                      sent_text: str) -> bool:
+    """baseline と同じ文面の抽出（「OK」→「OK」の同一返答）を、フォールバックで採用して
+    よい形か。アシスタント発言数が増えたことの確認は呼び出し側が行う（必須）。
+    送信文そのもの（エコー）は除く。"""
+    if extracted is None or baseline is None:
+        return False
+    answer = _normalize(extracted)
+    if not answer or answer != _normalize(baseline):
+        return False
+    return _removing_whitespace(answer) != _removing_whitespace(sent_text)
+
+
 # extract.js が muse.ai ページ上で「応答がまだ無い」ことを示す理由
 NO_ANSWER_REASONS = frozenset({"no-candidate", "empty-text"})
 
@@ -228,7 +244,9 @@ def completion_sent_at(entry_last_sent_at: Optional[datetime], record_sent_at: d
 
 
 class TaskStore:
-    """タスク記録の保持（最新 MAX_TASK_RECORDS 件）。"""
+    """タスク記録の保持（最新 MAX_TASK_RECORDS 件）。上限を超えたら完了済みの古いものから
+    捨てる。回答待ち（pending）の記録は押し出さない（押し出すと回答を回収できず、
+    busy 判定からも外れて後続の送信と回答が混線する。pending はタイムアウトで必ず完了する）。"""
 
     def __init__(self) -> None:
         self.records: list[TaskRecord] = []   # 新しいものが先頭
@@ -240,7 +258,11 @@ class TaskStore:
                             timeout_seconds=timeout_seconds,
                             entries=[TaskEntry(pane=p) for p in targets])
         self.records.insert(0, record)
-        del self.records[MAX_TASK_RECORDS:]
+        for i in range(len(self.records) - 1, 0, -1):
+            if len(self.records) <= MAX_TASK_RECORDS:
+                break
+            if self.records[i].is_complete:
+                del self.records[i]
         return record
 
     def find(self, task_id: UUID) -> Optional[TaskRecord]:

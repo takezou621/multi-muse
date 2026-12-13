@@ -192,6 +192,34 @@ scripts/make-dmg.sh         # リリースビルド + .app + ad-hoc 署名 → D
    再生成させる。返事が止まったペインは自動ナッジで追い込む。
 4. ここまでの流れと回答はすべてローカル履歴に残り、Markdown で持ち出せる。
 
+## 自動制御（multimuse-ctl）について
+
+SSH 越しのコマンドで送信・到達確認・返信回収を行う制御 API と `multimuse-ctl` は、
+現時点では **Omarchy 版のみ**の実装です（使い方・終了コード・プロトコルは
+[`omarchy/README.md` の「自動制御」](omarchy/README.md#自動制御multimuse-ctl)）。
+
+GitHub（`takezou621/muse-coord` の専用 Issue）経由で 1号〜4号のどこからでも他の号へ
+送れる **any-to-any 中継（`multimuse-ctl relay send --from 2 --to 3,4 --wait 60 '…'`）**
+も Omarchy 版のアプリが受信側になる（使い方と各 Muse 側の一回限りの前提は
+[`omarchy/README.md` の「any-to-any 中継」](omarchy/README.md#any-to-any-中継multimuse-ctl-relay)）。
+送信側 CLI は標準ライブラリ + gh だけで動くので macOS でも使えるが、**macOS 版アプリ側の
+relay 受信は未実装**（残課題）。
+
+macOS 版は未実装です。理由と残課題:
+
+- 理由: Omarchy 版の実装と検証を優先した。macOS 版にはアプリ内のソケットサーバ
+  （Swift）がまだ無い。
+- 共有できるもの: プロトコル（JSON Lines・op・エラーコード・終了コード）と CLI は
+  そのまま使える形にしてある。`omarchy/multimuse/ctl.py` は標準ライブラリだけで動き、
+  macOS では `~/Library/Application Support/MultiMuse/run/control.sock` を見に行く。
+- 残課題: (1) `ControlServer`（POSIX `socket` + `getpeereid` による UID 検証 +
+  0600 トークン + flock）と `ControlService`（`CoordinationController` に UI 副作用を
+  持たない送信入口を足す）を Swift で実装し `swift test` を追加する。(2) ウィンドウが
+  隠れているときの App Nap / WKWebView のタイマー間引きで到達確認が遅れないか、
+  Mac mini 実機で確認する（必要なら `ProcessInfo.beginActivity`）。(3) GUI に
+  ログインしていない状態からは起動できない（Omarchy 版と同じく、一度 GUI でアプリを
+  起動しておく前提）。
+
 ## 既知の制限・未検証事項
 
 - **DOM 注入・抽出は実機のログイン後 muse.ai DOM に対して未検証です。** セレクタは一般的な

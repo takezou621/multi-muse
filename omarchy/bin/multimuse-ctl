@@ -1,0 +1,29 @@
+#!/bin/sh
+# multimuse-ctl（multi-muse Omarchy 版の制御 CLI）ランチャー。
+# 使い方: multimuse-ctl status / send --to 2,3,4 '...' --wait 60 / wait <job_id> / result
+#
+# 起動中の multi-muse にローカル Unix ソケットで接続する（同じユーザーで実行すること。
+# SSH 経由でも可）。PYTHONPATH の探索順は bin/multimuse と同じ:
+#     1. $MULTIMUSE_HOME（明示指定）
+#     2. このスクリプトの 1 つ上（= リポジトリの omarchy/ から直接起動した場合）
+#     3. インストール時に埋め込まれた実パス（install-local.sh / PKGBUILD が置換する）
+set -e
+INSTALLED_HOME="@MULTIMUSE_INSTALLED_HOME@"
+
+has_pkg() { [ -n "$1" ] && [ -f "$1/multimuse/__init__.py" ]; }
+
+SELF="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+SCRIPT_PARENT="$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)"
+if has_pkg "${MULTIMUSE_HOME:-}"; then
+  PKG_HOME="$MULTIMUSE_HOME"
+elif has_pkg "$SCRIPT_PARENT"; then
+  PKG_HOME="$SCRIPT_PARENT"
+elif has_pkg "$INSTALLED_HOME"; then
+  PKG_HOME="$INSTALLED_HOME"
+else
+  echo "multimuse-ctl: multimuse パッケージが見つかりません" \
+       "(MULTIMUSE_HOME / $SCRIPT_PARENT / $INSTALLED_HOME)" >&2
+  exit 1
+fi
+export PYTHONPATH="$PKG_HOME${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m multimuse.ctl "$@"
