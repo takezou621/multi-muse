@@ -298,34 +298,63 @@ public enum MockChatHTML {
     </html>
     """
 
-    /// 実 muse.ai コンポーザ再現（2026-12-13 実機診断）: 空欄時は送信ボタンが無く
+    /// 実 muse.ai コンポーザ再現（2026-12-13/14 実機診断）: 空欄時は送信ボタンが無く
     /// Attach / Dictate だけ。入力状態は信頼できる input イベント（実編集）でのみ
     /// 更新され、送信ボタンは非同期レンダリングで少し遅れて現れる。value の直接
     /// 設定 + 合成 input イベントでは状態が更新されず送信できない。
+    /// 長文（80 字以上）または改行を含む入力では textarea が伸び、ツールバー行が
+    /// 入力欄の下 72px へ移り、送信ボタン出現も 550ms 遅れる。またページ上部に
+    /// 無関係な Send feedback / サイドバー Send ボタンを置き誤クリック防止も検証する。
+    /// （extract_js で Swift エスケープ解釈されるため JS 内にバックスラッシュを書かない）
     public static let reactVariant: String = """
     <!doctype html>
     <html lang="ja">
-    <head><meta charset="utf-8"><title>Mock React Composer</title></head>
+    <head>
+    <meta charset="utf-8"><title>Mock React Composer</title>
+    <style>
+    header, aside { margin-bottom: 12px; }
+    #composer { display: flex; align-items: center; gap: 8px; padding: 8px; border: 1px solid #ccc; }
+    #composer.multiline { flex-direction: column; align-items: stretch; }
+    #composer.multiline #input { height: 140px; }
+    #composer.multiline #toolbar { margin-top: 72px; display: flex; justify-content: flex-end; gap: 8px; }
+    #toolbar { display: flex; gap: 8px; }
+    </style>
+    </head>
     <body>
+    <header><button id="feedback" type="button" aria-label="Send feedback">Send feedback</button></header>
+    <aside><button id="sidebar-send" type="button" aria-label="Send">Send</button></aside>
     <div id="chat"></div>
     <div id="composer">
-      <button aria-label="Attach file"></button>
-      <textarea id="input" aria-label="Message" placeholder="Message"></textarea>
-      <button id="dictate" aria-label="Dictate a message"></button>
-      <button id="send" aria-label="Send message" style="display:none"></button>
+      <div id="input-wrap"><textarea id="input" aria-label="Message" placeholder="Message"></textarea></div>
+      <div id="toolbar">
+        <button id="attach" type="button" aria-label="Attach file">Attach</button>
+        <button id="dictate" type="button" aria-label="Dictate a message">Dictate</button>
+        <button id="send" type="button" aria-label="Send message" style="display:none">Send</button>
+      </div>
     </div>
     <script>
     (function() {
       window.__sendCount = 0;
+      window.__wrongClick = '';
       var state = '';
+      var timer = null;
       var input = document.getElementById('input');
+      var composer = document.getElementById('composer');
+      ['feedback', 'sidebar-send', 'attach', 'dictate'].forEach(function(id) {
+        document.getElementById(id).addEventListener('click', function() {
+          window.__wrongClick = id;
+        });
+      });
       input.addEventListener('input', function(e) {
         if (!e.isTrusted) { return; }
         state = input.value;
-        setTimeout(function() {
+        var isLong = state.length >= 80 || state.indexOf(String.fromCharCode(10)) !== -1;
+        composer.className = isLong ? 'multiline' : '';
+        if (timer) { clearTimeout(timer); }
+        timer = setTimeout(function() {
           document.getElementById('send').style.display = state ? '' : 'none';
           document.getElementById('dictate').style.display = state ? 'none' : '';
-        }, 50);
+        }, isLong ? 550 : 50);
       });
       document.getElementById('send').addEventListener('click', function() {
         if (!state) { return; }
@@ -338,6 +367,7 @@ public enum MockChatHTML {
         document.getElementById('chat').appendChild(m);
         state = '';
         input.value = '';
+        composer.className = '';
         document.getElementById('send').style.display = 'none';
         document.getElementById('dictate').style.display = '';
       });

@@ -370,5 +370,10 @@ final class ChatInjectorParseTests: XCTestCase {
         XCTAssertTrue(js.contains("no-send-target"))
         XCTAssertFalse(js.contains("KeyboardEvent"))
         XCTAssertTrue(ChatInjector.resubmitFunction.contains("KeyboardEvent"))
+        let buttonOnlyJS = ChatInjector.resubmitJS(needle: "長文テスト", buttonOnly: true)
+        XCTAssertTrue(buttonOnlyJS.contains("\"buttonOnly\":true"))
+        XCTAssertTrue(buttonOnlyJS.contains("長文テスト"))
+        let defaultResubJS = ChatInjector.resubmitJS(needle: "長文テスト")
+        XCTAssertFalse(defaultResubJS.contains("\"buttonOnly\":true"))
     }
 }

@@ -10,7 +10,7 @@
   "inject.js": {
    "source": "Sources/MultiMuseCore/ChatInjector.swift",
    "symbol": "ChatInjector.js(text:)",
-   "sha256": "afaf12a9db56102b3ea9621bf1d59b3193fc54e134de7af3a241baaa736fee79"
+   "sha256": "d544b6d9eefaac687f32531b91e1458196c398cbe3d6e284347e46fc36111ec8"
   },
   "confirm_cleared.js": {
    "source": "Sources/MultiMuseCore/ChatInjector.swift",
@@ -70,22 +70,22 @@
   "delivery_probe.js": {
    "source": "Sources/MultiMuseCore/DeliveryProbe.swift",
    "symbol": "DeliveryProbe.jsFunction",
-   "sha256": "ccd00f17ecc78616ac8bc47157d303cc2fe65d34c2962b4541b4f4983e0eea9f"
+   "sha256": "609acfa11e17108dbdf7dc8f8f086d2d15493e1ade2ef05cc8cc824230fb5599"
   },
   "resubmit.js": {
    "source": "Sources/MultiMuseCore/ChatInjector.swift",
    "symbol": "ChatInjector.resubmitFunction",
-   "sha256": "e90406467e116e424ff7e4ed7825106bbbba6e839568376ab0c2b12e959beef5"
+   "sha256": "9ebe223b04a981b77899f63f8b961a54f90dd7704e7db12f11dbf0db9f7a6bb5"
   },
   "diagnose.js": {
    "source": "Sources/MultiMuseCore/ChatInjector.swift",
    "symbol": "ChatInjector.diagnoseJS",
-   "sha256": "81cdd36318fbf975fab4253d953cc4a4bc957011ed532b0371022ba2ae2843f4"
+   "sha256": "452252c16e028bce0dfe00e575fd23ddc2ee3b7712bb54c793427f217fae161e"
   },
   "clear_draft.js": {
    "source": "Sources/MultiMuseCore/ChatInjector.swift",
    "symbol": "ChatInjector.clearDraftFunction",
-   "sha256": "c0a19f38f605c5e38e7603481cc2d9579c895e75d2f1683bd1d5864c28a3f48f"
+   "sha256": "873b51392e09112ea0516e13fefc5df73faa783b697ceb052f0f33a8d893aed9"
   },
   "fixtures/delivery_variant.html": {
    "source": "Sources/MultiMuseCore/MockChatHTML.swift",
@@ -95,7 +95,7 @@
   "fixtures/react_variant.html": {
    "source": "Sources/MultiMuseCore/MockChatHTML.swift",
    "symbol": "MockChatHTML.reactVariant",
-   "sha256": "72a117d34b6502783101800992ae0889c336d5c437f0b31701145a7b7c91228b"
+   "sha256": "3e9602b222a27715e4383f17741dc30ea8410295c55ead52ebd201748ea4f22c"
   }
  }
 }

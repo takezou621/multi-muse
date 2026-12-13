@@ -393,35 +393,60 @@ final class PaneController: NSObject {
             } else {
                 var sendMethod = outcome.sendMethod
                 var sendExecuted = outcome.sendExecuted == true
+                var resubmitFailureReason: String?
                 if !sendExecuted {
-                    // 送信ボタンがまだ現れていない（入力反映の非同期レンダリング待ち）。
-                    // 少し待って host を再確認し、needle 照合つき resubmit で
-                    // クリックする（再注入しない）。
-                    try? await Task.sleep(nanoseconds: 400_000_000)
-                    if !Task.isCancelled, await musePageState() == .muse,
-                       let rjson = await evaluateToString(ChatInjector.resubmitJS(needle: text), timeout: 5),
-                       let resub = try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self,
-                                                             from: Data(rjson.utf8)),
-                       resub.ok {
-                        sendMethod = resub.sendMethod
-                        sendExecuted = true
+                    // 送信ボタンがまだ現れていない（入力反映・長文レイアウト切替の非同期待ち）。
+                    // 途中は buttonOnly で送信ボタン出現だけをポーリングし（Enter 早打ち防止）、
+                    // 最後の試行だけ Enter フォールバックを許す。再注入はしない。
+                    let waitScheduleNS: [UInt64] = [200_000_000, 300_000_000, 400_000_000, 600_000_000]
+                    for (idx, waitNS) in waitScheduleNS.enumerated() {
+                        if Task.isCancelled { break }
+                        try? await Task.sleep(nanoseconds: waitNS)
+                        if Task.isCancelled { break }
+                        if await musePageState() != .muse {
+                            resubmitFailureReason = "send-not-executed"
+                            break
+                        }
+                        let buttonOnly = idx < waitScheduleNS.count - 1
+                        let rjson = await evaluateToString(
+                            ChatInjector.resubmitJS(needle: text, buttonOnly: buttonOnly), timeout: 5)
+                        guard let rjson,
+                              let resub = try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self,
+                                                                    from: Data(rjson.utf8)) else {
+                            resubmitFailureReason = "evaluate-failed"
+                            break
+                        }
+                        if resub.ok {
+                            sendMethod = resub.sendMethod
+                            sendExecuted = true
+                            break
+                        }
+                        if resub.reason != "no-send-target" {
+                            resubmitFailureReason = (resub.reason == "evaluate-failed")
+                                ? "evaluate-failed" : "send-not-executed"
+                            break
+                        }
                     }
                 }
-                if Task.isCancelled {
-                    result = ChatInjector.SendResult(ok: false, reason: "cancelled",
-                                                     inputSelector: outcome.inputSelector,
-                                                     candidates: outcome.candidates ?? 0)
-                } else if !sendExecuted {
-                    // テキストは書き込み済みなので send-not-executed に正規化する
-                    // （delivery が未書き込みと誤認して再注入しないため）。
-                    result = ChatInjector.SendResult(ok: false, reason: "send-not-executed",
+                if !sendExecuted {
+                    // テキストは書き込み済みなので、キャンセルや input-mismatch を含め
+                    // evaluate-failed 以外は send-not-executed に正規化する
+                    // （delivery / relay が未書き込みと誤認して再注入・二重送信しないため）。
+                    result = ChatInjector.SendResult(ok: false,
+                                                     reason: resubmitFailureReason ?? "send-not-executed",
                                                      inputSelector: outcome.inputSelector,
                                                      candidates: outcome.candidates ?? 0)
                 } else {
                     // チャット UI は送信後に非同期で入力欄をクリアする。少し待って事後確認する。
-                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    if !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                    }
                     if Task.isCancelled {
-                        result = ChatInjector.SendResult(ok: false, reason: "cancelled")
+                        // 送信操作は実行済みなので未書き込み扱い（cancelled）にしない。
+                        result = ChatInjector.SendResult(ok: false, reason: "send-not-confirmed",
+                                                         sendMethod: sendMethod,
+                                                         inputSelector: outcome.inputSelector,
+                                                         candidates: outcome.candidates ?? 0)
                     } else if let clearJSON = await evaluateToString(ChatInjector.confirmClearedJS, timeout: 5),
                        let clear = try? JSONDecoder().decode(ChatInjector.ClearCheck.self,
                                                              from: Data(clearJSON.utf8)),

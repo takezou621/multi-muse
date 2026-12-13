@@ -58,10 +58,17 @@
       try { done = document.execCommand('delete', false, null); } catch (e) {}
     }
     if (!done || norm(input.value || '')) {
+      const prev = input.value;
       const proto = input.tagName.toLowerCase() === 'textarea'
         ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, 'value');
       if (desc && desc.set) { desc.set.call(input, ''); } else { input.value = ''; }
+      try {
+        const tracker = input._valueTracker;
+        if (tracker && typeof tracker.setValue === 'function') {
+          tracker.setValue(prev || ' ');
+        }
+      } catch (e) {}
       input.dispatchEvent(new InputEvent('input',
         { bubbles: true, data: null, inputType: 'deleteContentBackward' }));
       input.dispatchEvent(new Event('change', { bubbles: true }));

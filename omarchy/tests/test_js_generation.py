@@ -88,6 +88,11 @@ class ExtractJsTests(unittest.TestCase):
             payload = source.split("\n", 1)[1]   # GENERATED ヘッダを除いた本体
             self.assertTrue(payload.lstrip().startswith("(needle) =>"),
                             f"{rel} は引数 1 個の関数式で始まること")
+        button_only_call = bundle.build_call(
+            "resubmit.js", {"needle": "長文テスト", "buttonOnly": True})
+        self.assertIn("'not-muse-host'", button_only_call)
+        self.assertIn('"buttonOnly": true', button_only_call)
+        self.assertIn('"長文テスト"', button_only_call)
 
 
 class StaticHygieneTests(unittest.TestCase):

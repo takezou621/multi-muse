@@ -322,6 +322,12 @@ class DeliveryUnitTest(unittest.TestCase):
         self.assertEqual(delivery.attempts, 1)
         self.assertEqual(delivery.issue, DeliveryIssue.SEND_NOT_CONFIRMED)
 
+    def test_standard_injection_reserve_covers_polling_and_clear_wait(self) -> None:
+        """P2 回帰: ボタン出現待ちポーリング（1.5s）+ クリア待ち（0.7s）= 2.2s を超える
+        余裕を injection_reserve_seconds（3.0s）として確保すること。"""
+        self.assertEqual(STANDARD_TIMING.injection_reserve_seconds, 3.0)
+        self.assertGreater(STANDARD_TIMING.injection_reserve_seconds, 2.2)
+
     def test_pre_send_generating_is_not_reaction(self) -> None:
         """待機中に観測した generating は反応と数えない（送信後のみ反応とみなす）。"""
         delivery = Delivery(pane=PaneID(1), origin=DeliveryOrigin.BROADCAST, text="テスト",

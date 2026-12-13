@@ -113,8 +113,8 @@ public struct DeliveryTiming: Sendable, Equatable {
     /// delivery 開始からこの秒数で理由付き未達にする
     public var deadline: TimeInterval
     /// deadline までの残り時間がこの秒数に足りないときは注入・再送を始めない
-    /// （クリア待ち 0.7 秒を含む注入 1 回分に足りないと、半端な注入のまま
-    /// deadline を迎える。watchdog と注入の競合を避ける）
+    /// （ボタン出現待ちポーリング最大 1.5 秒 + クリア待ち 0.7 秒を含む注入 1 回分に
+    /// 足りないと、半端な注入のまま deadline を迎える。watchdog と注入の競合を避ける）
     public var injectionReserveSeconds: TimeInterval
 
     public init(fastPollInterval: TimeInterval = 0.5,
@@ -126,7 +126,7 @@ public struct DeliveryTiming: Sendable, Equatable {
                 maxResubmits: Int = 2,
                 noReactionNotice: TimeInterval = 15,
                 deadline: TimeInterval = 55,
-                injectionReserveSeconds: TimeInterval = 2) {
+                injectionReserveSeconds: TimeInterval = 3) {
         self.fastPollInterval = fastPollInterval
         self.fastWindowSeconds = fastWindowSeconds
         self.pollInterval = pollInterval

@@ -113,9 +113,9 @@ class DeliveryTiming:
     no_reaction_notice: float = 15.0
     deadline: float = 55.0
     # deadline までの残り時間がこの秒数に足りないときは注入・再送を始めない
-    # （クリア待ち 0.7 秒を含む注入 1 回分に足りないと、半端な注入のまま
-    # deadline を迎える。watchdog と注入の競合を避ける）
-    injection_reserve_seconds: float = 2.0
+    # （ボタン出現待ちポーリング最大 1.5 秒 + クリア待ち 0.7 秒を含む注入 1 回分に
+    # 足りないと、半端な注入のまま deadline を迎える。watchdog と注入の競合を避ける）
+    injection_reserve_seconds: float = 3.0
 
 
 STANDARD_TIMING = DeliveryTiming()

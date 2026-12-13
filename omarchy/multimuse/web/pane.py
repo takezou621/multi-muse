@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from ..core import link_policy
 from ..core.delivery import DeliveryProbeResult
@@ -21,10 +21,14 @@ from ..core.state import PaneState, decode_signals, map_signals
 from ..core.state import ProbeSignals
 from ..panes import HOME_URL, PaneConfig
 from .jsbridge import JSBundle, JSBundleError
-from .session import PaneSession
+
+if TYPE_CHECKING:
+    from .session import PaneSession
 
 CONFIRM_WAIT_SECONDS = 0.7   # macOS 版と同じ「送信後のクリア待ち」
-SEND_TARGET_WAIT_SECONDS = 0.4  # 送信ボタン出現待ち（入力反映の非同期レンダリング）
+# 送信ボタン出現待ちのポーリング間隔（合計 1.5s。長文の非同期レイアウト切替にも追従）。
+# 途中は buttonOnly=True でボタン出現だけを待ち、最終試行のみ Enter フォールバックを許す。
+SEND_TARGET_WAIT_SCHEDULE = (0.2, 0.3, 0.4, 0.6)
 EVALUATE_TIMEOUT_SECONDS = 5.0   # delivery 系の評価タイムアウト（jsbridge と同じ値）
 
 
@@ -231,38 +235,53 @@ class PaneController:
             return SendResult(ok=False, reason=outcome.reason or "unknown")
         send_method = outcome.send_method
         if outcome.send_executed is not True:
-            # 送信ボタンがまだ現れていない（入力反映待ち）。少し待って、
-            # needle 照合つき resubmit でクリックする（再注入はしない）。
+            # 送信ボタンがまだ現れていない（入力反映・長文レイアウト切替待ち）。
+            # 途中は buttonOnly=True でボタン出現だけをポーリングし（Enter 早打ち防止）、
+            # 最終試行だけ Enter フォールバックを許す（再注入はしない）。
+            resub_ok = False
+            resub_failure_reason: Optional[str] = None
             try:
-                await asyncio.sleep(SEND_TARGET_WAIT_SECONDS)
+                for idx, wait_seconds in enumerate(SEND_TARGET_WAIT_SCHEDULE):
+                    await asyncio.sleep(wait_seconds)
+                    if await self._muse_page_check() != link_policy.MusePageCheck.MUSE:
+                        resub_failure_reason = "send-not-executed"
+                        break
+                    button_only = idx < len(SEND_TARGET_WAIT_SCHEDULE) - 1
+                    arg: object = {"needle": text, "buttonOnly": True} if button_only else text
+                    js = self.bundle.build_call("resubmit.js", arg)
+                    resub = ResubmitOutcome.parse(await self.evaluate_to_string(js))
+                    if resub.ok:
+                        send_method = resub.send_method
+                        resub_ok = True
+                        break
+                    if resub.reason != "no-send-target":
+                        # テキストは書き込み済み。input-mismatch 等を素通しすると
+                        # delivery が未書き込みと誤認して即時再注入（二重送信）する。
+                        resub_failure_reason = ("evaluate-failed" if resub.reason == "evaluate-failed"
+                                                else "send-not-executed")
+                        break
             except asyncio.CancelledError:
-                return SendResult(ok=False, reason="cancelled",
-                                  input_selector=outcome.input_selector,
-                                  candidates=outcome.candidates or 0)
-            if await self._muse_page_check() != link_policy.MusePageCheck.MUSE:
+                # テキストは書き込み済み。sleep / host 確認 / 評価のどこでキャンセルされても
+                # 未書き込み扱い（cancelled）にせず send-not-executed に正規化する。
                 return SendResult(ok=False, reason="send-not-executed",
                                   input_selector=outcome.input_selector,
                                   candidates=outcome.candidates or 0)
-            js = self.bundle.build_call("resubmit.js", text)
-            resub = ResubmitOutcome.parse(await self.evaluate_to_string(js))
-            if not resub.ok:
-                # テキストは書き込み済み。input-mismatch 等を素通しすると
-                # delivery が未書き込みと誤認して即時再注入（二重送信）する。
-                reason = ("evaluate-failed" if resub.reason == "evaluate-failed"
-                          else "send-not-executed")
-                return SendResult(ok=False, reason=reason,
+            if not resub_ok:
+                return SendResult(ok=False, reason=resub_failure_reason or "send-not-executed",
                                   input_selector=outcome.input_selector,
                                   candidates=outcome.candidates or 0)
-            send_method = resub.send_method
 
         # 4) チャット UI の非同期クリアを待つ
+        # 5) 事後確認: 入力欄がクリアされたか（評価不能時は macOS 版と同じく ok 扱い）
         try:
             await asyncio.sleep(CONFIRM_WAIT_SECONDS)
+            clear = await self._confirm_cleared()
         except asyncio.CancelledError:
-            return SendResult(ok=False, reason="cancelled")
-
-        # 5) 事後確認: 入力欄がクリアされたか（評価不能時は macOS 版と同じく ok 扱い）
-        clear = await self._confirm_cleared()
+            # 送信操作は実行済みなので未書き込み扱い（cancelled）にしない。
+            return SendResult(ok=False, reason="send-not-confirmed",
+                              send_method=send_method,
+                              input_selector=outcome.input_selector,
+                              candidates=outcome.candidates or 0)
         if clear is not None and clear.blocked:
             return SendResult(ok=False, reason="send-not-confirmed",
                               send_method=send_method,

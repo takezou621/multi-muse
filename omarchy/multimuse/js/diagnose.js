@@ -68,13 +68,99 @@
     }
     const ir = input.getBoundingClientRect();
     const formOf = input.closest ? input.closest('form') : null;
+    const inDifferentRegion = (b) => {
+      const regions = ['[role="dialog"]', 'dialog', 'header', 'nav', 'aside', 'footer'];
+      for (const sel of regions) {
+        let ib = null, bb = null;
+        try { ib = input.closest ? input.closest(sel) : null; } catch (e) {}
+        try { bb = b.closest ? b.closest(sel) : null; } catch (e) {}
+        if (ib !== bb) return true;
+      }
+      return false;
+    };
+    const MSG_SEL = '[data-role="assistant"], [data-role="user"], [data-author="assistant"], [data-author="user"], [data-message-role="assistant"], [data-message-role="user"], .markdown-body, .user-message';
+    const otherInputs = sorted.filter((el) => el !== input);
+    const inForeignArea = (b) => {
+      if (b.closest) {
+        let msg = null;
+        try { msg = b.closest(MSG_SEL); } catch (e) {}
+        if (msg && !msg.contains(input)) return true;
+        let bf = null;
+        try { bf = b.closest('form'); } catch (e) {}
+        if (bf && bf !== formOf) return true;
+      }
+      for (const other of otherInputs) {
+        let anc = other.parentElement;
+        for (let i = 0; anc && i < 6; i += 1) {
+          if (anc === document.body || anc === document.documentElement || anc.contains(input)) break;
+          if (anc.contains(b)) return true;
+          anc = anc.parentElement;
+        }
+      }
+      return false;
+    };
+    const vh = window.innerHeight || 800;
+    const hasForeignContent = (anc) => {
+      for (const other of otherInputs) {
+        if (anc.contains(other)) return true;
+      }
+      if (anc.querySelectorAll) {
+        const bad = anc.querySelectorAll(MSG_SEL + ', header, nav, aside, footer');
+        for (const el of bad) {
+          if (!el.contains(input)) return true;
+        }
+      }
+      return false;
+    };
+    const composerBoxes = [];
+    let cur = input.parentElement;
+    for (let i = 0; cur && i < 8; i += 1) {
+      if (cur === document.body || cur === document.documentElement) break;
+      const tag = (cur.tagName || '').toLowerCase();
+      const role = (cur.getAttribute && cur.getAttribute('role') || '').toLowerCase();
+      if (tag === 'main' || role === 'main' || tag === 'nav' || tag === 'aside'
+          || tag === 'header' || tag === 'footer' || tag === 'dialog' || role === 'dialog') {
+        break;
+      }
+      if (hasForeignContent(cur)) break;
+      const ns = window.getComputedStyle(cur);
+      const nr = cur.getBoundingClientRect();
+      if (ns.display === 'contents' || (nr.width < 1 && nr.height < 1)) {
+        cur = cur.parentElement;
+        continue;
+      }
+      if (nr.height > ir.height + 220 || nr.bottom > ir.bottom + 180 || nr.top < ir.top - 60) {
+        break;
+      }
+      if (nr.height > Math.max(vh * 0.65, ir.height + 180)) break;
+      composerBoxes.push(cur);
+      if (formOf && cur === formOf) break;
+      cur = cur.parentElement;
+    }
+    const inComposerBox = (b) => composerBoxes.some((box) => box.contains(b));
+    const distRect = (r, tr) => {
+      const dx = r.right < tr.left ? tr.left - r.right : (r.left > tr.right ? r.left - tr.right : 0);
+      const dy = r.bottom < tr.top ? tr.top - r.bottom : (r.top > tr.bottom ? r.top - tr.bottom : 0);
+      return dx + dy;
+    };
+    const closerToOtherInput = (b) => {
+      if (otherInputs.length === 0) return false;
+      const br = b.getBoundingClientRect();
+      const di = distRect(br, ir);
+      for (const other of otherInputs) {
+        if (distRect(br, other.getBoundingClientRect()) <= di) return true;
+      }
+      return false;
+    };
     buttons = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'))
       .filter(vis)
       .filter((b) => {
+        if (inDifferentRegion(b) || inForeignArea(b)) return false;
+        if (inComposerBox(b)) return true;
+        if (closerToOtherInput(b)) return false;
         const r = b.getBoundingClientRect();
-        const near = r.right >= ir.left - 90 && r.left <= ir.right + 90
-          && r.bottom >= ir.top - 40 && r.top <= ir.bottom + 40;
-        return near;   // sameForm は表示のみ（全体 form で本文ラベルを拾わない）
+        return r.right >= ir.left - 140 && r.left <= ir.right + 140
+          && r.bottom >= ir.top - 40 && r.top <= ir.bottom + 140;
       })
       .slice(0, 40)
       .map((b) => ({
@@ -91,6 +177,7 @@
           ? b.className.slice(0, 120) : null,
         rect: rect(b),
         sameForm: !!(formOf && b.closest && b.closest('form') === formOf),
+        inComposer: inComposerBox(b),
       }));
   }
   const ae = document.activeElement;

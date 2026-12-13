@@ -468,4 +468,552 @@ final class MockChatWebViewTests: XCTestCase {
         let count2 = try await webView.evaluateJavaScript("window.__sendCount || 0") as? Int
         XCTAssertEqual(count2, 1, "書き換えられた入力欄では再送しない")
     }
+
+    // MARK: - 長文・改行・レイアウト変化（2026-12-14 回帰）
+
+    private func waitForInput(_ webView: WKWebView, timeout: TimeInterval = 8) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let json = try await webView.evaluateJavaScript(PaneStateProbe.jsSource) as? String,
+               let signals = PaneStateProbe.decode(json),
+               signals.chatInputPresent {
+                return
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTFail("入力欄が時間内に現れませんでした")
+    }
+
+    /// 200 字超・改行を含む長文送信で textarea が伸び、ツールバーが下 72px へ移り、
+    /// 送信ボタン出現も 550ms 遅れる React 型コンポーザで確実に送信できること。
+    /// ページ上部の Send feedback やサイドバーの Send、Attach/Dictate は誤クリックしない。
+    func testLongMultilineSendOnReactComposerWithMovedAndDelayedButton() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let longText = """
+        【転送】1号 の回答（長文・改行回帰テスト）:
+        > これは200字を超える長文と複数改行を含むメッセージの送信検証です。実機では約80字以上で textarea が縦に伸び、送信ボタンが近傍判定（上下40px）から外れるか出現が遅れて sendNotConfirmed になっていました。
+        > 二行目の引用テキストとして、さらに十分な文字数を追加して複数行折り返しとレイアウト切替を確実に発生させます（ABCDE-12345）。
+        （以上、1号 から転送）
+        """
+        XCTAssertGreaterThan(longText.count, 200, "テスト文は 200 字超であること")
+        XCTAssertTrue(longText.contains("\n"), "テスト文は改行を含むこと")
+
+        webView.loadHTMLString(MockChatHTML.reactVariant,
+                               baseURL: URL(string: "https://muse.ai/mock-react-long")!)
+        try await waitForInput(webView)
+
+        let injJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: longText)) as? String
+        let inj = injJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj?.ok, true)
+        XCTAssertEqual(inj?.sendExecuted, false, "非同期レンダリング前は送信未実行を返す")
+        XCTAssertEqual(inj?.reason, "no-send-target")
+
+        // PaneController と同じポーリング手順: 途中は buttonOnly で早打ち Enter を防ぐ
+        let scheduleNS: [UInt64] = [200_000_000, 300_000_000, 400_000_000, 600_000_000]
+        var clicked: ChatInjector.ResubmitOutcome?
+        var polls = 0
+        for (idx, waitNS) in scheduleNS.enumerated() {
+            try await Task.sleep(nanoseconds: waitNS)
+            polls += 1
+            let buttonOnly = idx < scheduleNS.count - 1
+            let rjson = try await webView.evaluateJavaScript(
+                ChatInjector.resubmitJS(needle: longText, buttonOnly: buttonOnly)) as? String
+            let resub = rjson.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+            if resub?.ok == true {
+                clicked = resub
+                break
+            }
+            XCTAssertEqual(resub?.reason, "no-send-target", "ボタン出現前は no-send-target で待ち続ける")
+        }
+
+        XCTAssertEqual(clicked?.ok, true, "遅延・位置移動した送信ボタンをポーリングで押せる")
+        XCTAssertEqual(clicked?.sendMethod, "button", "Enter フォールバックではなく送信ボタンをクリック")
+        XCTAssertGreaterThanOrEqual(polls, 2, "550ms 遅延を複数回ポーリングで拾う")
+
+        let clearJSON = try await webView.evaluateJavaScript(ChatInjector.confirmClearedJS) as? String
+        let clear = clearJSON.flatMap { try? JSONDecoder().decode(ChatInjector.ClearCheck.self, from: Data($0.utf8)) }
+        XCTAssertEqual(clear?.empty, true, "送信後に入力欄がクリアされている")
+
+        let lastSent = try await webView.evaluateJavaScript("window.__lastSent || ''") as? String
+        XCTAssertEqual(lastSent, longText, "200 字超・改行入りの全文が欠損なく送信される")
+        let count = try await webView.evaluateJavaScript("window.__sendCount || 0") as? Int
+        XCTAssertEqual(count, 1)
+        let wrongClick = try await webView.evaluateJavaScript("window.__wrongClick || ''") as? String
+        XCTAssertEqual(wrongClick, "", "Attach/Dictate/Send feedback/サイドバー Send を誤クリックしない")
+
+        let probe = try await deliveryProbe(webView, needle: longText)
+        XCTAssertEqual(probe?.userMatches, 1, "長文ユーザー発言が delivery probe で検知される")
+    }
+
+    /// コンポーザ内に送信ボタンが無いとき、ページ全体の Send feedback・サイドバー Send・
+    /// 会話内の Send・Attach/Dictate/Stop へフォールバックして誤クリックしないこと。
+    func testNoFallbackToPageWideSendButtons() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let html = """
+        <!doctype html>
+        <html lang="ja">
+        <head><meta charset="utf-8"><style>
+        #chat { height: 220px; }
+        #composer { padding: 8px; border: 1px solid #ccc; }
+        #input { width: 400px; height: 120px; }
+        </style></head>
+        <body>
+        <header><button id="fb" type="button" aria-label="Send feedback">Send feedback</button></header>
+        <aside><button id="sb" type="button" aria-label="Send">Send</button></aside>
+        <div id="chat">
+          <div data-role="assistant" class="markdown-body">
+            応答本文 <button id="chat-send" type="button" aria-label="Send">Send</button>
+          </div>
+        </div>
+        <div id="composer">
+          <textarea id="input" placeholder="Message"></textarea>
+          <button id="attach" type="button" aria-label="Attach file">Attach</button>
+          <button id="dictate" type="button" aria-label="Dictate a message">Dictate</button>
+          <button id="stop" type="button" aria-label="送信を停止">送信を停止</button>
+        </div>
+        <script>
+        window.__wrong = '';
+        ['fb', 'sb', 'chat-send', 'attach', 'dictate', 'stop'].forEach(function(id) {
+          document.getElementById(id).addEventListener('click', function() { window.__wrong = id; });
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-no-send")!)
+        try await waitForInput(webView)
+
+        let text = String(repeating: "長文誤クリック防止テスト文章。", count: 16) + "\n2行目の検証テキスト。"
+        let injJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: text)) as? String
+        let inj = injJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj?.ok, true)
+        XCTAssertEqual(inj?.sendExecuted, false)
+        XCTAssertEqual(inj?.reason, "no-send-target")
+
+        let rjson = try await webView.evaluateJavaScript(
+            ChatInjector.resubmitJS(needle: text, buttonOnly: true)) as? String
+        let resub = rjson.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(resub?.ok, false)
+        XCTAssertEqual(resub?.reason, "no-send-target")
+
+        let wrong = try await webView.evaluateJavaScript("window.__wrong || ''") as? String
+        XCTAssertEqual(wrong, "", "無関係ボタンや除外ラベルを一切クリックしない")
+    }
+
+    /// 同一コンポーザ内で送信ボタンが textarea の右 120px 超に離れている場合でも
+    /// 送信ボタンをクリックし、拡張レイアウト時の diagnoseJS にも含まれること。
+    func testSendButtonFarHorizontallyInsideComposerAndDiagnose() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let html = """
+        <!doctype html>
+        <html lang="ja">
+        <head><meta charset="utf-8"><style>
+        #composer { display: flex; align-items: flex-end; gap: 12px; padding: 8px; }
+        #input { width: 320px; height: 100px; }
+        .tool { width: 48px; height: 36px; }
+        </style></head>
+        <body>
+        <header><button id="fb" type="button" aria-label="Send feedback">Send feedback</button></header>
+        <div id="composer">
+          <div style="display: contents"><textarea id="input" placeholder="Message"></textarea></div>
+          <button class="tool" id="attach" type="button" aria-label="Attach file">A</button>
+          <button class="tool" id="mode" type="button" aria-label="Mode">M</button>
+          <button class="tool" id="dictate" type="button" aria-label="Dictate a message">D</button>
+          <button class="tool" id="send" type="button" aria-label="Send message">Send</button>
+        </div>
+        <script>
+        window.__lastSent = '';
+        window.__wrong = '';
+        ['fb', 'attach', 'mode', 'dictate'].forEach(function(id) {
+          document.getElementById(id).addEventListener('click', function() { window.__wrong = id; });
+        });
+        document.getElementById('send').addEventListener('click', function() {
+          var t = document.getElementById('input');
+          window.__lastSent = t.value;
+          t.value = '';
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-wide")!)
+        try await waitForInput(webView)
+
+        let diagJSON = try await webView.evaluateJavaScript(ChatInjector.diagnoseJS) as? String
+        XCTAssertNotNil(diagJSON)
+        XCTAssertTrue(diagJSON?.contains("Send message") == true, "diagnose がコンポーザ内の離れた送信ボタンを拾う")
+        XCTAssertFalse(diagJSON?.contains("Send feedback") == true, "diagnose がヘッダの Send feedback を拾わない")
+
+        let longText = String(repeating: "横方向ツールバー配置テスト。", count: 18) + "\n改行あり長文。"
+        let injJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: longText)) as? String
+        let inj = injJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj?.ok, true)
+        XCTAssertEqual(inj?.sendExecuted, true)
+        XCTAssertEqual(inj?.sendMethod, "button")
+        let sent = try await webView.evaluateJavaScript("window.__lastSent || ''") as? String
+        XCTAssertEqual(sent, longText)
+        let wrong = try await webView.evaluateJavaScript("window.__wrong || ''") as? String
+        XCTAssertEqual(wrong, "")
+    }
+
+    /// P1 回帰: 会話末尾直上（上 20px 以内）・別 form・別入力欄近傍・resend/再送信/送信設定・
+    /// inDifferentRegion 両方向（dialog 内入力欄 vs 外部 Send ボタン）を誤クリックせず、
+    /// diagnoseJS にも会話・別 form・別入力欄のボタンを拾わないこと。
+    func testNoWrongClickNearChatOtherFormOtherInputAndDifferentRegion() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let html = """
+        <!doctype html>
+        <html lang="ja">
+        <head><meta charset="utf-8"><style>
+        body { margin: 8px; }
+        #chat { margin-bottom: 8px; }
+        .assistant-tail { padding: 4px; background: #eee; }
+        #other-form { display: inline-flex; gap: 4px; margin-bottom: 8px; }
+        #sub-box { display: inline-flex; gap: 4px; margin-bottom: 8px; }
+        #composer { padding: 8px; border: 1px solid #ccc; }
+        #input { width: 420px; height: 110px; }
+        </style></head>
+        <body>
+        <div id="chat">
+          <div data-role="assistant" class="markdown-body assistant-tail">
+            最新応答 <button id="chat-send" type="button" aria-label="Send">Send</button>
+            <button id="chat-resend" type="button" aria-label="Resend">Resend</button>
+          </div>
+        </div>
+        <form id="other-form">
+          <input id="search-input" type="search" value="">
+          <button id="other-form-send" type="submit" aria-label="Send">Send</button>
+        </form>
+        <div id="sub-box">
+          <input id="sub-input" type="text" value="">
+          <button id="sub-send" type="button" aria-label="Send">Send</button>
+        </div>
+        <div id="composer">
+          <textarea id="input" placeholder="Message"></textarea>
+          <button id="resend" type="button" aria-label="Resend">Resend</button>
+          <button id="jp-resend" type="button" aria-label="再送信">再送信</button>
+          <button id="send-cfg" type="button" aria-label="送信設定">送信設定</button>
+          <button id="send-hist" type="button" aria-label="送信履歴">送信履歴</button>
+        </div>
+        <script>
+        window.__wrong = '';
+        ['chat-send', 'chat-resend', 'other-form-send', 'sub-send',
+         'resend', 'jp-resend', 'send-cfg', 'send-hist'].forEach(function(id) {
+          document.getElementById(id).addEventListener('click', function(e) {
+            e.preventDefault();
+            window.__wrong = id;
+          });
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-near-guard")!)
+        try await waitForInput(webView)
+
+        let diagJSON = try await webView.evaluateJavaScript(ChatInjector.diagnoseJS) as? String ?? ""
+        XCTAssertFalse(diagJSON.contains("chat-send") || diagJSON.contains("\"text\":\"Send\""),
+                       "diagnoseJS は会話直上・別 form・別入力欄の Send ボタンを拾わない: \(diagJSON)")
+
+        let text = String(repeating: "近傍誤クリック防止の長文テスト。", count: 16) + "\n2行目の本文。"
+        let injJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: text)) as? String
+        let inj = injJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj?.ok, true)
+        XCTAssertEqual(inj?.sendExecuted, false)
+        XCTAssertEqual(inj?.reason, "no-send-target")
+
+        let rjson = try await webView.evaluateJavaScript(
+            ChatInjector.resubmitJS(needle: text, buttonOnly: true)) as? String
+        let resub = rjson.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(resub?.ok, false)
+        XCTAssertEqual(resub?.reason, "no-send-target")
+
+        let wrong = try await webView.evaluateJavaScript("window.__wrong || ''") as? String
+        XCTAssertEqual(wrong, "", "会話直上・別 form・別入力欄・resend 系を一切誤クリックしない")
+
+        // inDifferentRegion 両方向: dialog 内の入力欄から dialog 外の近傍 Send を押さない
+        let dialogHTML = """
+        <!doctype html>
+        <html lang="ja"><head><meta charset="utf-8"><style>
+        #outside-send { margin-bottom: 4px; }
+        #dlg { border: 1px solid #888; padding: 8px; }
+        #input { width: 320px; height: 80px; }
+        </style></head><body>
+        <button id="outside-send" type="button" aria-label="Send">Send</button>
+        <div id="dlg" role="dialog">
+          <textarea id="input" placeholder="Dialog input"></textarea>
+        </div>
+        <script>
+        window.__wrong = '';
+        document.getElementById('outside-send').addEventListener('click', function() {
+          window.__wrong = 'outside-send';
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(dialogHTML, baseURL: URL(string: "https://muse.ai/mock-dialog-dir")!)
+        try await waitForInput(webView)
+        let dlgInjJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: "ダイアログ内入力")) as? String
+        let dlgInj = dlgInjJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(dlgInj?.ok, true)
+        XCTAssertEqual(dlgInj?.sendExecuted, false)
+        XCTAssertEqual(dlgInj?.reason, "no-send-target")
+        let dlgWrong = try await webView.evaluateJavaScript("window.__wrong || ''") as? String
+        XCTAssertEqual(dlgWrong, "", "dialog 内の入力欄から外部の近傍 Send ボタンを誤クリックしない")
+    }
+
+    /// P1 回帰: contenteditable（既定 white-space: normal）への改行付き長文（200 字超）注入で、
+    /// execCommand 成功経路および textContent フォールバック経路の双方が set-value-failed にならず送信できること。
+    func testContentEditableLongMultilineInjectionAndFallback() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let longText = """
+        【転送】1号 の回答（contenteditable 改行長文テスト）:
+        > 1行目: contenteditable に改行と空行を含む 200 字超のテキストを注入したとき、innerText の改行正規化や white-space: normal によるスペース畳み込みで set-value-failed にならないことを確認します。
+
+        > 2行目: 空行を挟んだ後続の引用テキスト（CE-MULTILINE-98765）です。十分な文字数を確保して長文回帰を検証します。
+        （以上、1号 から転送）
+        """
+        XCTAssertGreaterThan(longText.count, 200)
+
+        let html = """
+        <!doctype html>
+        <html lang="ja"><head><meta charset="utf-8"><style>
+        #ce { width: 420px; min-height: 100px; border: 1px solid #999; white-space: normal; }
+        </style></head><body>
+        <div id="composer">
+          <div id="ce" contenteditable="true" role="textbox"></div>
+          <button id="send" type="button" aria-label="Send message">Send</button>
+        </div>
+        <script>
+        window.__lastSent = '';
+        window.__sendCount = 0;
+        document.getElementById('send').addEventListener('click', function() {
+          var ce = document.getElementById('ce');
+          window.__sendCount++;
+          window.__lastSent = ce.textContent || ce.innerText || '';
+          ce.innerHTML = '';
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-ce-exec")!)
+        try await waitForInput(webView)
+
+        // 1) 通常経路（execCommand insertText）
+        let inj1JSON = try await webView.evaluateJavaScript(ChatInjector.js(text: longText)) as? String
+        let inj1 = inj1JSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj1?.ok, true, "contenteditable 通常経路で set-value-failed にならない: \(inj1JSON ?? "")")
+        XCTAssertEqual(inj1?.sendExecuted, true)
+        XCTAssertEqual(inj1?.sendMethod, "button")
+        let count1 = try await webView.evaluateJavaScript("window.__sendCount || 0") as? Int
+        XCTAssertEqual(count1, 1)
+        let sent1 = try await webView.evaluateJavaScript("window.__lastSent || ''") as? String ?? ""
+        XCTAssertTrue(sent1.contains("CE-MULTILINE-98765"), "後半まで欠損なく送信される")
+
+        // 2) execCommand 失敗 → textContent フォールバック経路（white-space: normal）
+        _ = try await webView.evaluateJavaScript("document.execCommand = function() { return false; }; 'ok'")
+        let inj2JSON = try await webView.evaluateJavaScript(ChatInjector.js(text: longText)) as? String
+        let inj2 = inj2JSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj2?.ok, true, "white-space: normal の textContent フォールバックでも set-value-failed にならない: \(inj2JSON ?? "")")
+        XCTAssertEqual(inj2?.sendExecuted, true)
+        XCTAssertEqual(inj2?.sendMethod, "button")
+        let sent2 = try await webView.evaluateJavaScript("window.__lastSent || ''") as? String
+        XCTAssertEqual(sent2, longText, "フォールバック経路でも改行込み全文が送信される")
+    }
+
+    /// P2 回帰: 2×2 実画面相当の小ペイン（450×360）で長文コンポーザの高さが vh*0.65 を超えても
+    /// composerBoxes から脱落せず、near(b) の外（右 150px 超）にある送信ボタンを確実に押せること。
+    func testSmallPane450x360LongMultilineComposerNotDropped() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 450, height: 360))
+        let html = """
+        <!doctype html>
+        <html lang="ja"><head><meta charset="utf-8"><style>
+        body { margin: 4px; }
+        #composer { display: flex; flex-direction: column; padding: 12px; border: 1px solid #ccc; }
+        #input { width: 160px; height: 140px; }
+        #toolbar { margin-top: 72px; display: flex; justify-content: flex-end; gap: 8px; }
+        #send { width: 64px; height: 32px; }
+        </style></head><body>
+        <div id="composer">
+          <textarea id="input" placeholder="Message"></textarea>
+          <div id="toolbar">
+            <button id="attach" type="button" aria-label="Attach file">A</button>
+            <button id="send" type="button" aria-label="Send message">Send</button>
+          </div>
+        </div>
+        <script>
+        window.__lastSent = '';
+        document.getElementById('send').addEventListener('click', function() {
+          var t = document.getElementById('input');
+          window.__lastSent = t.value;
+          t.value = '';
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-small-pane")!)
+        try await waitForInput(webView)
+
+        // レイアウト前提: #composer の高さが vh*0.65 (234) および ir.height+120 (260) を超え、
+        // かつ #send が #input から右 140px 超離れている（composerBoxes 脱落なら near も外れる）
+        let metricsJSON = try await webView.evaluateJavaScript("""
+        JSON.stringify((function(){
+          var ir = document.getElementById('input').getBoundingClientRect();
+          var cr = document.getElementById('composer').getBoundingClientRect();
+          var sr = document.getElementById('send').getBoundingClientRect();
+          return { vh: window.innerHeight, ch: Math.round(cr.height), ih: Math.round(ir.height),
+                   dx: Math.round(sr.left - ir.right) };
+        })())
+        """) as? String ?? ""
+        let diagJSON = try await webView.evaluateJavaScript(ChatInjector.diagnoseJS) as? String ?? ""
+        XCTAssertTrue(diagJSON.contains("\"inComposer\":true"),
+                      "450x360 小ペインでもコンポーザ枠から脱落しない（metrics=\(metricsJSON) diag=\(diagJSON)）")
+
+        let longText = String(repeating: "小ペイン長文テスト。", count: 22) + "\n2行目。"
+        let injJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: longText)) as? String
+        let inj = injJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj?.ok, true)
+        XCTAssertEqual(inj?.sendExecuted, true, "小ペインでも送信ボタンを見失わず押せる（metrics=\(metricsJSON)）")
+        XCTAssertEqual(inj?.sendMethod, "button")
+        let sent = try await webView.evaluateJavaScript("window.__lastSent || ''") as? String
+        XCTAssertEqual(sent, longText)
+    }
+
+    /// P2 回帰: コンポーザ内に disabled / aria-disabled="true" の送信ボタンが存在するとき、
+    /// buttonOnly: false の最終ポーリングおよび Delivery の resubmit でも Enter フォールバックを抑止して
+    /// no-send-target を返し、ボタンが有効化された後は通常どおりクリック送信できること。
+    func testDisabledSendButtonSuppressesEnterFallbackAndResubmit() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let html = """
+        <!doctype html>
+        <html lang="ja"><head><meta charset="utf-8"></head><body>
+        <div id="composer">
+          <textarea id="input" placeholder="Message"></textarea>
+          <button id="send" type="button" aria-label="Send message" disabled>Send</button>
+        </div>
+        <script>
+        window.__enterCount = 0;
+        window.__lastSent = '';
+        document.getElementById('input').addEventListener('keydown', function(e) {
+          if (e.key === 'Enter') { window.__enterCount++; }
+        });
+        document.getElementById('send').addEventListener('click', function() {
+          var t = document.getElementById('input');
+          window.__lastSent = t.value;
+          t.value = '';
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-disabled-send")!)
+        try await waitForInput(webView)
+
+        let text = "disabled 送信ボタン時の Enter 抑止テスト"
+        let injJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: text)) as? String
+        let inj = injJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj?.ok, true)
+        XCTAssertEqual(inj?.sendExecuted, false)
+        XCTAssertEqual(inj?.reason, "no-send-target")
+
+        // disabled のまま buttonOnly: false（最終ポーリング / Delivery resubmit 相当）を呼んでも Enter しない
+        let r1JSON = try await webView.evaluateJavaScript(ChatInjector.resubmitJS(needle: text)) as? String
+        let r1 = r1JSON.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(r1?.ok, false)
+        XCTAssertEqual(r1?.reason, "no-send-target")
+        let enter1 = try await webView.evaluateJavaScript("window.__enterCount || 0") as? Int
+        XCTAssertEqual(enter1, 0, "disabled 送信ボタン存在時は Enter を送出しない")
+
+        // aria-disabled="true" でも同様に Enter を抑止する
+        _ = try await webView.evaluateJavaScript(
+            "var b=document.getElementById('send'); b.disabled=false; b.setAttribute('aria-disabled','true'); 'ok'")
+        let r2JSON = try await webView.evaluateJavaScript(ChatInjector.resubmitJS(needle: text)) as? String
+        let r2 = r2JSON.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(r2?.ok, false)
+        XCTAssertEqual(r2?.reason, "no-send-target")
+        let enter2 = try await webView.evaluateJavaScript("window.__enterCount || 0") as? Int
+        XCTAssertEqual(enter2, 0, "aria-disabled=\"true\" 送信ボタン存在時も Enter を送出しない")
+
+        // 有効化後はボタンクリックで送信できる
+        _ = try await webView.evaluateJavaScript(
+            "var b=document.getElementById('send'); b.removeAttribute('aria-disabled'); 'ok'")
+        let r3JSON = try await webView.evaluateJavaScript(ChatInjector.resubmitJS(needle: text)) as? String
+        let r3 = r3JSON.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(r3?.ok, true)
+        XCTAssertEqual(r3?.sendMethod, "button")
+        let sent = try await webView.evaluateJavaScript("window.__lastSent || ''") as? String
+        XCTAssertEqual(sent, text)
+    }
+
+    /// P2 回帰: 200 字超の長文で先頭 48 文字が一致していても、49 文字目以降の書き換え・
+    /// 末尾追記・途中切れドラフトでは resubmit が input-mismatch を返し送信しないこと。
+    func testResubmitTailFingerprintDetectsLateDraftEdit() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        loadDeliveryVariant(webView, mode: "normal")
+        let longText = String(repeating: "長文指紋照合の先頭から続く本文です。", count: 12) + "末尾マーカーXYZ987。"
+        XCTAssertGreaterThan(longText.count, 200)
+        _ = try await deliveryProbe(webView, needle: longText)
+
+        // 1) 後半書き換え（先頭 48 文字は完全一致）
+        let editedTail = String(longText.dropLast(15)) + "ユーザーが書き換えた末尾。"
+        try await setInputValue(webView, editedTail)
+        let r1JSON = try await webView.evaluateJavaScript(ChatInjector.resubmitJS(needle: longText)) as? String
+        let r1 = r1JSON.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(r1?.ok, false)
+        XCTAssertEqual(r1?.reason, "input-mismatch", "後半書き換えは input-mismatch で送信しない")
+
+        // 2) 末尾追記
+        try await setInputValue(webView, longText + "ユーザー追記テキスト")
+        let r2JSON = try await webView.evaluateJavaScript(ChatInjector.resubmitJS(needle: longText)) as? String
+        let r2 = r2JSON.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(r2?.ok, false)
+        XCTAssertEqual(r2?.reason, "input-mismatch", "末尾追記は input-mismatch で送信しない")
+
+        // 3) 途中切れドラフト（先頭 80 文字だけ残存）
+        try await setInputValue(webView, String(longText.prefix(80)))
+        let r3JSON = try await webView.evaluateJavaScript(ChatInjector.resubmitJS(needle: longText)) as? String
+        let r3 = r3JSON.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(r3?.ok, false)
+        XCTAssertEqual(r3?.reason, "input-mismatch", "途中切れドラフトは input-mismatch で送信しない")
+
+        let countBefore = try await webView.evaluateJavaScript("window.__sendCount || 0") as? Int
+        XCTAssertEqual(countBefore, 0, "不一致ケースでは 1 回も送信されない")
+
+        // 4) 全文一致なら送信成功
+        try await setInputValue(webView, longText)
+        let r4JSON = try await webView.evaluateJavaScript(ChatInjector.resubmitJS(needle: longText)) as? String
+        let r4 = r4JSON.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(r4?.ok, true)
+        XCTAssertEqual(r4?.sendMethod, "button")
+    }
+
+    /// P3 回帰: execCommand フォールバック時に beforeinput が value 変更より前に発火し、
+    /// input / change が value 変更後に発火すること。
+    func testBeforeInputFiresBeforeValueMutationInFallback() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let html = """
+        <!doctype html>
+        <html lang="ja"><head><meta charset="utf-8"></head><body>
+        <div id="composer">
+          <textarea id="input"></textarea>
+          <button id="send" type="button" aria-label="Send">Send</button>
+        </div>
+        <script>
+        window.__events = [];
+        document.execCommand = function() { return false; };
+        var t = document.getElementById('input');
+        ['beforeinput', 'input', 'change'].forEach(function(ev) {
+          t.addEventListener(ev, function() {
+            window.__events.push(ev + ':' + t.value);
+          });
+        });
+        </script>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-beforeinput")!)
+        try await waitForInput(webView)
+
+        let injJSON = try await webView.evaluateJavaScript(ChatInjector.js(text: "順序検証")) as? String
+        let inj = injJSON.flatMap { try? JSONDecoder().decode(ChatInjector.InjectionOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(inj?.ok, true)
+        let events = try await webView.evaluateJavaScript("window.__events.join('|')") as? String
+        XCTAssertEqual(events, "beforeinput:|input:順序検証|change:順序検証",
+                       "beforeinput は value 変更前に発火し、input/change は変更後に発火する")
+    }
 }

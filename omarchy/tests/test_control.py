@@ -819,24 +819,27 @@ class ControlPathTests(unittest.TestCase):
                 resolve_control_paths({"MULTIMUSE_CONTROL_DIR": "rel"}, **linux)
 
 
-@unittest.skipUnless(__import__("importlib.util", fromlist=["util"]).find_spec("gi"),
-                     "gi（WebKitGTK）が無い環境では pane.py を import できない")
 class ResubmitNormalizationTests(unittest.TestCase):
-    """no-send-target 後の resubmit 失敗理由の正規化（書き込み済みを
-    未書き込みと誤認して再注入＝二重送信しない）。"""
+    """no-send-target 後のボタン出現待ちポーリングと失敗理由の正規化
+    （書き込み済みを未書き込みと誤認して再注入＝二重送信しない）。"""
 
-    def _pane(self, resub_json):
-        from multimuse.core import link_policy
+    def _pane(self, eval_answers, *, wait_schedule=(0.0, 0.0, 0.0, 0.0)):
+        from multimuse.web import pane as pane_mod
         from multimuse.web.pane import PaneController
+
+        calls: list[tuple[str, object]] = []
 
         class _Bundle:
             def get(self, rel):
                 return ""
             def build_inject(self, text):
+                calls.append(("inject", text))
                 return "inject"
             def build_call(self, rel, arg):
+                calls.append((rel, arg))
                 return "resubmit"
             def guarded(self, rel):
+                calls.append(("guarded", rel))
                 return "guarded"
 
         class _View:
@@ -846,31 +849,193 @@ class ResubmitNormalizationTests(unittest.TestCase):
         class _Session:
             view = _View()
 
+        orig_schedule = pane_mod.SEND_TARGET_WAIT_SCHEDULE
+        orig_confirm = pane_mod.CONFIRM_WAIT_SECONDS
+        pane_mod.SEND_TARGET_WAIT_SCHEDULE = wait_schedule
+        pane_mod.CONFIRM_WAIT_SECONDS = 0.0
+
+        def restore():
+            pane_mod.SEND_TARGET_WAIT_SCHEDULE = orig_schedule
+            pane_mod.CONFIRM_WAIT_SECONDS = orig_confirm
+        self.addCleanup(restore)
+
         loop = asyncio.new_event_loop()
         self.addCleanup(loop.close)
         pane = PaneController(PANE_CONFIGS[1], _Session(), _Bundle(), loop)
-        answers = iter([
-            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
-            '"inputSelector":"textarea","candidates":1}',
-            resub_json,
-        ])
+        answers = iter(eval_answers)
 
         async def fake_eval(js):
             return next(answers)
         pane.evaluate_to_string = fake_eval
-        return pane, loop
+        return pane, loop, calls
 
     def test_input_mismatch_normalized(self) -> None:
-        pane, loop = self._pane('{"ok":false,"reason":"input-mismatch"}')
+        pane, loop, calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+            '{"ok":false,"reason":"input-mismatch"}',
+        ])
         result = loop.run_until_complete(pane._perform_inject("文", False))
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "send-not-executed")
+        # input-mismatch は即打ち切り（残りのポーリングを回さない）
+        resub_calls = [c for c in calls if c[0] == "resubmit.js"]
+        self.assertEqual(len(resub_calls), 1)
 
     def test_evaluate_failed_kept(self) -> None:
-        pane, loop = self._pane('{"ok":false,"reason":"evaluate-failed"}')
+        pane, loop, calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+            '{"ok":false,"reason":"evaluate-failed"}',
+        ])
         result = loop.run_until_complete(pane._perform_inject("文", False))
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "evaluate-failed")
+        resub_calls = [c for c in calls if c[0] == "resubmit.js"]
+        self.assertEqual(len(resub_calls), 1)
+
+    def test_delayed_button_found_by_polling_long_multiline(self) -> None:
+        """長文・改行送信で送信ボタン出現が遅れても、buttonOnly ポーリングで拾う。"""
+        long_text = ("長文遅延出現テストの本文です。" * 15) + "\n2行目の検証テキスト。"
+        self.assertGreater(len(long_text), 200)
+        pane, loop, calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":true,"sendMethod":"button"}',
+            '{"present":true,"empty":true}',
+        ])
+        result = loop.run_until_complete(pane._perform_inject(long_text, False))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.send_method, "button")
+        resub_calls = [arg for rel, arg in calls if rel == "resubmit.js"]
+        self.assertEqual(len(resub_calls), 3)
+        self.assertTrue(all(isinstance(a, dict) and a.get("buttonOnly") is True
+                            and a.get("needle") == long_text for a in resub_calls))
+
+    def test_final_poll_allows_enter_fallback(self) -> None:
+        """全中間ポーリングで見つからない場合、最終試行だけ Enter フォールバックを許す。"""
+        pane, loop, calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":true,"sendMethod":"enter"}',
+            '{"present":true,"empty":true}',
+        ])
+        result = loop.run_until_complete(pane._perform_inject("Enter送信UI向け", False))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.send_method, "enter")
+        resub_calls = [arg for rel, arg in calls if rel == "resubmit.js"]
+        self.assertEqual(len(resub_calls), 4)
+        self.assertTrue(all(isinstance(a, dict) and a.get("buttonOnly") is True
+                            for a in resub_calls[:-1]))
+        self.assertEqual(resub_calls[-1], "Enter送信UI向け")
+
+    def test_cancel_during_polling_sleep_normalizes_to_send_not_executed(self) -> None:
+        """P2 回帰: テキスト書き込み後のポーリング sleep 中にキャンセルされても
+        未書き込み扱い（cancelled）にせず send-not-executed に正規化する。"""
+        from multimuse.core.delivery import wrote_or_possibly_sent
+
+        pane, loop, _calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+        ], wait_schedule=(10.0,))
+
+        async def run():
+            task = asyncio.create_task(pane._perform_inject("キャンセル文", False))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            return await task
+
+        result = loop.run_until_complete(run())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "send-not-executed")
+        self.assertTrue(wrote_or_possibly_sent(result))
+
+    def test_cancel_during_polling_eval_normalizes_to_send_not_executed(self) -> None:
+        """P2 回帰: ポーリング中の evaluate_to_string で CancelledError が起きても
+        sleep 中と同様に send-not-executed に正規化する。"""
+        from multimuse.core.delivery import wrote_or_possibly_sent
+
+        pane, loop, _calls = self._pane([])
+        step = {"n": 0}
+
+        async def fake_eval(js):
+            step["n"] += 1
+            if step["n"] == 1:
+                return ('{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+                        '"inputSelector":"textarea","candidates":1}')
+            raise asyncio.CancelledError()
+
+        pane.evaluate_to_string = fake_eval
+        result = loop.run_until_complete(pane._perform_inject("評価キャンセル", False))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "send-not-executed")
+        self.assertTrue(wrote_or_possibly_sent(result))
+
+    def test_cancel_during_confirm_wait_normalizes_to_send_not_confirmed(self) -> None:
+        """P2 回帰: 送信操作実行後のクリア待ち中にキャンセルされても、送信済み状態と
+        整合するよう send-not-confirmed（wrote_or_possibly_sent=True）を返す。"""
+        from multimuse.core.delivery import wrote_or_possibly_sent
+        from multimuse.web import pane as pane_mod
+
+        pane, loop, _calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+            '{"ok":true,"sendMethod":"button"}',
+        ])
+        pane_mod.CONFIRM_WAIT_SECONDS = 10.0
+
+        async def run():
+            task = asyncio.create_task(pane._perform_inject("送信後キャンセル", False))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            return await task
+
+        result = loop.run_until_complete(run())
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "send-not-confirmed")
+        self.assertEqual(result.send_method, "button")
+        self.assertTrue(wrote_or_possibly_sent(result))
+
+    def test_page_navigation_during_polling_stops_immediately(self) -> None:
+        """ポーリング中に muse.ai から離脱した場合は即打ち切り send-not-executed を返す。"""
+        from multimuse.core import link_policy
+
+        pane, loop, calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+        ])
+        checks = iter([link_policy.MusePageCheck.MUSE, link_policy.MusePageCheck.NOT_MUSE])
+
+        async def fake_check():
+            return next(checks)
+
+        pane._muse_page_check = fake_check
+        result = loop.run_until_complete(pane._perform_inject("離脱テスト", False))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "send-not-executed")
+        resub_calls = [c for c in calls if c[0] == "resubmit.js"]
+        self.assertEqual(len(resub_calls), 0)
+
+    def test_all_polls_no_send_target_returns_send_not_executed(self) -> None:
+        """disabled 送信ボタン等で全試行が no-send-target なら send-not-executed を返す。"""
+        pane, loop, calls = self._pane([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":false,"reason":"no-send-target"}',
+            '{"ok":false,"reason":"no-send-target"}',
+        ])
+        result = loop.run_until_complete(pane._perform_inject("disabled送信UI", False))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "send-not-executed")
+        resub_calls = [c for c in calls if c[0] == "resubmit.js"]
+        self.assertEqual(len(resub_calls), 4)
 
 
 if __name__ == "__main__":

@@ -21,9 +21,16 @@
     }
     return false;
   };
-  // 入力欄の選択は confirmClearedJS と同じ方法
+  // 入力欄の選択は confirmClearedJS と同じ方法（textarea / contenteditable を優先）
   const inputs = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], input[type="text"], input[type="search"]'))
     .filter(vis).filter(editable);
+  const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+  inputs.sort((a, b) => {
+    const ka = a.tagName.toLowerCase() === 'textarea' || a.isContentEditable ? 1 : 0;
+    const kb = b.tagName.toLowerCase() === 'textarea' || b.isContentEditable ? 1 : 0;
+    if (ka !== kb) return kb - ka;
+    return area(b) - area(a);
+  });
   // 指紋: NFKC + 小文字化のうえ、空白・ゼロ幅文字・Markdown 記号を除く
   // （blockquote 描画で > が消えても一致させるため）
   const SKIP = ' \t\n\r\f\v                 　​‌‍‎‏﻿>*_`#~|-';

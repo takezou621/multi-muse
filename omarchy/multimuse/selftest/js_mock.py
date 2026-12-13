@@ -30,8 +30,8 @@ MOCK_TEXT = "セルフテスト送信メッセージ"
 # 設計 §6.9 の 28 に、delivery probe の host ガード負例 1 件と userTotal
 # （強い階層のユーザー発言総数、blind 判定の基準）の検証 1 件、合成 GTK 入力
 # イベント（クリックでフォーカス、キーで文字入力）の検証 1 件、React 型
-# コンポーザ・診断・clear-draft の 3 件を足して 34。
-EXPECTED_CHECKS = 34
+# コンポーザ・診断・clear-draft・長文改行送信の 4 件を足して 35。
+EXPECTED_CHECKS = 35
 
 
 class _Checks:
@@ -426,6 +426,28 @@ def run_js_selftest(loop, paths) -> int:
                      and kept == "ユーザーの下書き"
                      and outcome2.ok and cleared == "|none|1",
                      f"got {outcome}/{kept!r} {outcome2}/{cleared!r}")
+        # 長文・改行送信（200 字超）: textarea が伸びてツールバーが下 72px へ移り、
+        # 送信ボタン出現も 550ms 遅れるレイアウト切替でも確実に送信でき、
+        # Attach/Dictate/Send feedback/サイドバー Send を誤クリックしない。
+        long_text = (
+            "【転送】1号 の回答（長文・改行セルフテスト）:\n"
+            "> これは200字を超える長文と複数改行を含むメッセージの送信検証です。"
+            "textarea が縦に伸びてツールバーが下へ移り、送信ボタン出現が遅れるケースでも"
+            "コンポーザ内の送信ボタンを見失わず押せることを確認します。\n"
+            "> 二行目の追加テキスト（ABCDE-12345）として十分な文字数を補い、"
+            "実機の長文レイアウト切替と遅延レンダリングの双方を再現します。\n"
+            "（以上、1号 から転送）"
+        )
+        long_result = await pane.inject_text(long_text)
+        long_sent = await pane.evaluate_to_string("window.__lastSent || ''")
+        wrong_click = await pane.evaluate_to_string("window.__wrongClick || ''")
+        send_count = await pane.evaluate_to_string("String(window.__sendCount || 0)")
+        checks.check("react-composer-long-multiline",
+                     ok and len(long_text) > 200 and long_result.ok
+                     and long_result.send_method == "button"
+                     and long_sent == long_text and wrong_click == ""
+                     and send_count == "2",
+                     f"len={len(long_text)} got {long_result} wrong={wrong_click!r} count={send_count}")
 
         # probe（delivery）は host ガードで not-muse-host を返す
         pane.load_html(_load("delivery_variant.html"), "https://example.com/mock-external")

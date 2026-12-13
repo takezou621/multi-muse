@@ -354,6 +354,13 @@ final class DeliveryTrackerTests: XCTestCase {
         XCTAssertEqual(delivery.issue, .sendNotConfirmed)
     }
 
+    /// P2 回帰: ボタン出現待ちポーリング（1.5s）+ クリア待ち（0.7s）= 2.2s を超える
+    /// 余裕を injectionReserveSeconds（3.0s）として確保すること。
+    func testStandardInjectionReserveCoversPollingAndClearWait() {
+        XCTAssertEqual(DeliveryTiming.standard.injectionReserveSeconds, 3.0)
+        XCTAssertGreaterThan(DeliveryTiming.standard.injectionReserveSeconds, 2.2)
+    }
+
     /// 待機中に観測した generating は反応と数えない（送信後のみ反応とみなす）。
     func testPreSendGeneratingIsNotReaction() {
         let startedAt = Date(timeIntervalSinceReferenceDate: 0)
