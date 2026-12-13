@@ -1,4 +1,4 @@
-"""制御 API の操作（ping / status / send / wait / result）。gi 非依存。
+"""制御 API の操作（ping / status / send / wait / result / diagnose / clear_draft）。gi 非依存。
 
 送信は Coordinator.submit_send（UI の一斉送信と同じ注入・到達確認・タスク回収）に
 乗せるだけで、独自の注入経路を持たない。ジョブは独自の状態を持たず、
@@ -84,6 +84,10 @@ class ControlService:
             return await self._wait(params)
         if op == "result":
             return self.job_snapshot(self._job(params))
+        if op == "diagnose":
+            return await self._diagnose(params)
+        if op == "clear_draft":
+            return await self._clear_draft(params)
         raise ControlError(ErrorCode.UNKNOWN_OP, f"未知の op です: {op}",
                            {"ops": list(P.OPS)})
 
@@ -145,6 +149,33 @@ class ControlService:
             "last_generating_at": _iso(pane.last_generating_at),
             "idle_since": _iso(pane.idle_since),
         }
+
+    async def _diagnose(self, params: dict) -> dict:
+        targets = _parse_panes(params.get("panes"), name="panes", required=False)
+        panes = [self.coordinator._pane_by_id(pid) for pid in targets]
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*(p.diagnose() for p in panes)),
+                STATUS_PROBE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            results = [{"ok": False, "reason": "evaluate-failed"}] * len(panes)
+        return {"checked_at": _iso(datetime.now()),
+                "panes": {str(p.config.id.value): r for p, r in zip(panes, results)}}
+
+    async def _clear_draft(self, params: dict) -> dict:
+        targets = _parse_panes(params.get("to"), name="to", required=True)
+        text = params.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ControlError(ErrorCode.BAD_REQUEST, "text は空でない文字列で指定してください")
+        try:
+            panes, outcomes = await self.coordinator.clear_draft(targets, text)
+        except PanesBusy as e:
+            raise ControlError(ErrorCode.PANE_BUSY,
+                               f"到達確認中または回答待ちのペインがあります: {e}",
+                               {"busy_panes": [p.value for p in e.panes]})
+        return {"panes": {str(p.config.id.value):
+                          {"ok": o.ok, "reason": o.reason}
+                          for p, o in zip(panes, outcomes)}}
 
     # ---- send / wait / result ----
 

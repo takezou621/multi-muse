@@ -130,6 +130,19 @@ class _ChatPane:
         await asyncio.sleep(0)
         return ResubmitOutcome(ok=False, reason="no-input")
 
+    async def diagnose(self):
+        await asyncio.sleep(0)
+        return {"ok": True, "host": "muse.ai",
+                "inputs": [{"tag": "textarea", "valueLength": len(self.draft)}],
+                "buttons": [{"ariaLabel": "Dictate a message"}]}
+
+    async def clear_draft(self, needle):
+        await asyncio.sleep(0)
+        if self.draft != needle:
+            return ResubmitOutcome(ok=False, reason="input-mismatch")
+        self.draft = ""
+        return ResubmitOutcome(ok=True)
+
     async def inject_text(self, text, require_empty_input=False):
         await asyncio.sleep(0)
         self.inject_calls.append((text, require_empty_input))
@@ -418,6 +431,37 @@ class StatusAndErrorTests(_AppCase):
         self.assertIsNone(panes["4"]["logged_in"])   # 不明は推測しない
         code, one = self.ctl("status", "--panes", "2")
         self.assertEqual(list(one["data"]["panes"]), ["2"])
+
+    def test_diagnose_and_clear_draft_exact_only(self) -> None:
+        self.start_app(_panes({2: dict(draft="残った送信文")}))
+        code, out = self.ctl("diagnose", "--panes", "2")
+        self.assertEqual(code, P.EXIT_OK, out)
+        diag = out["data"]["panes"]["2"]
+        self.assertTrue(diag["ok"])
+        self.assertEqual(diag["inputs"][0]["tag"], "textarea")
+        self.assertNotIn("残った送信文", str(diag))   # 本文は含めない
+        # 不一致では消さない（ユーザーの下書き保護）
+        code, out = self.ctl("clear-draft", "--to", "2", "別の文")
+        self.assertEqual(code, P.EXIT_REJECTED, out)
+        self.assertFalse(out["data"]["panes"]["2"]["ok"])
+        code, out = self.ctl("status", "--panes", "2")
+        self.assertTrue(out["data"]["panes"]["2"]["draft_present"])
+        # 完全一致のときだけ消す
+        code, out = self.ctl("clear-draft", "--to", "2", "残った送信文")
+        self.assertEqual(code, P.EXIT_OK, out)
+        self.assertTrue(out["data"]["panes"]["2"]["ok"])
+        code, out = self.ctl("status", "--panes", "2")
+        self.assertFalse(out["data"]["panes"]["2"]["draft_present"])
+
+    def test_clear_draft_rejected_while_busy(self) -> None:
+        self.start_app(_panes({2: dict(gen_seconds=5.0)}))
+        code, out = self.ctl("send", "--to", "2", "質問です")
+        self.assertEqual(code, P.EXIT_OK, out)
+        self.panes[2].draft = "残った送信文"
+        code, out = self.ctl("clear-draft", "--to", "2", "残った送信文")
+        self.assertEqual(code, P.EXIT_REJECTED, out)
+        self.assertEqual(out["error"]["code"], "PANE_BUSY")
+        self.assertEqual(self.panes[2].draft, "残った送信文")
 
     def test_status_shows_generating_and_active_job(self) -> None:
         self.start_app(_panes({2: dict(gen_seconds=3.0)}))
@@ -773,6 +817,60 @@ class ControlPathTests(unittest.TestCase):
                 Path("/Users/u/Library/Application Support/MultiMuse/run"))
             with self.assertRaises(SystemExit):
                 resolve_control_paths({"MULTIMUSE_CONTROL_DIR": "rel"}, **linux)
+
+
+@unittest.skipUnless(__import__("importlib.util", fromlist=["util"]).find_spec("gi"),
+                     "gi（WebKitGTK）が無い環境では pane.py を import できない")
+class ResubmitNormalizationTests(unittest.TestCase):
+    """no-send-target 後の resubmit 失敗理由の正規化（書き込み済みを
+    未書き込みと誤認して再注入＝二重送信しない）。"""
+
+    def _pane(self, resub_json):
+        from multimuse.core import link_policy
+        from multimuse.web.pane import PaneController
+
+        class _Bundle:
+            def get(self, rel):
+                return ""
+            def build_inject(self, text):
+                return "inject"
+            def build_call(self, rel, arg):
+                return "resubmit"
+            def guarded(self, rel):
+                return "guarded"
+
+        class _View:
+            def get_uri(self):
+                return "https://muse.ai/chat"
+
+        class _Session:
+            view = _View()
+
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        pane = PaneController(PANE_CONFIGS[1], _Session(), _Bundle(), loop)
+        answers = iter([
+            '{"ok":true,"sendExecuted":false,"reason":"no-send-target",'
+            '"inputSelector":"textarea","candidates":1}',
+            resub_json,
+        ])
+
+        async def fake_eval(js):
+            return next(answers)
+        pane.evaluate_to_string = fake_eval
+        return pane, loop
+
+    def test_input_mismatch_normalized(self) -> None:
+        pane, loop = self._pane('{"ok":false,"reason":"input-mismatch"}')
+        result = loop.run_until_complete(pane._perform_inject("文", False))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "send-not-executed")
+
+    def test_evaluate_failed_kept(self) -> None:
+        pane, loop = self._pane('{"ok":false,"reason":"evaluate-failed"}')
+        result = loop.run_until_complete(pane._perform_inject("文", False))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "evaluate-failed")
 
 
 if __name__ == "__main__":

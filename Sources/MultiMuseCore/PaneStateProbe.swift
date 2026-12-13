@@ -62,7 +62,9 @@ public enum PaneStateProbe {
         if s.loginForm { return .loggedOut }
         if s.approvalDialog { return .approvalWaiting }
         if s.stopButton || s.typingIndicator { return .generating }
-        if s.chatInputPresent && s.sendButton { return .idle }
+        // 実 DOM（2026-12-13）: 空欄時は送信ボタン自体が無く Attach/Dictate のみ。
+        // チャット入力欄があり未ログイン/承認/生成中でなければ入力待ちとみなす。
+        if s.chatInputPresent { return .idle }
         return .unknown
     }
 
@@ -129,7 +131,8 @@ public enum PaneStateProbe {
           signals.samples.push('dialog:' + labelOf(d).slice(0, 40));
         }
       }
-      const chatInputs = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""]')).filter(vis);
+      const chatInputs = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""]'))
+        .filter(vis).filter((el) => el.isContentEditable || (!el.disabled && !el.readOnly));
       signals.chatInputPresent = chatInputs.length > 0;
       if (signals.chatInputPresent) {
         const t = chatInputs[0];

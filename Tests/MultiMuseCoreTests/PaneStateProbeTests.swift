@@ -48,13 +48,14 @@ final class PaneStateProbeTests: XCTestCase {
         XCTAssertEqual(PaneStateProbe.map(s2), .generating)
     }
 
-    func testIdleRequiresInputAndSend() {
+    func testIdleRequiresChatInput() {
         var s = PaneProbeSignals()
         s.chatInputPresent = true
         s.sendButton = true
         XCTAssertEqual(PaneStateProbe.map(s), .idle)
+        // 空欄時は送信ボタンが無い実 DOM でも、入力欄があれば入力待ち
         s.sendButton = false
-        XCTAssertEqual(PaneStateProbe.map(s), .unknown, "送信ボタンが見えなければ不明（推測しない）")
+        XCTAssertEqual(PaneStateProbe.map(s), .idle)
         var s2 = PaneProbeSignals()
         s2.sendButton = true
         XCTAssertEqual(PaneStateProbe.map(s2), .unknown)

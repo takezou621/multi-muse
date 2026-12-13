@@ -31,7 +31,7 @@ class ExtractJsTests(unittest.TestCase):
     def test_manifest_matches_files(self) -> None:
         manifest = json.loads((JS_DIR / "MANIFEST.json").read_text(encoding="utf-8"))
         files = manifest.get("files", {})
-        self.assertGreaterEqual(len(files), 16)
+        self.assertGreaterEqual(len(files), 19)
         for rel, meta in files.items():
             content = (JS_DIR / rel).read_text(encoding="utf-8")
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -56,9 +56,20 @@ class ExtractJsTests(unittest.TestCase):
         self.assertIn("'not-muse-host'", guarded_extract)
         guarded_confirm = bundle.guarded("confirm_cleared.js")
         self.assertIn("'not-muse-host'", guarded_confirm)
+        for rel in ("diagnose.js", "clear_draft.js"):
+            self.assertIn("'not-muse-host'", bundle.guarded(rel)
+                          if rel == "diagnose.js" else bundle.build_call(rel, "x"))
         # probe は全ホストで動く（未ログイン判定に必要）: ガードを付けない
         probe = bundle.get("probe.js")
         self.assertNotIn("not-muse-host", probe)
+
+    def test_inject_uses_real_editing_pipeline(self) -> None:
+        # 実 DOM では value 直接設定 + 合成 input で React 状態が更新されず
+        # 送信ボタンが現れなかった（2026-12-13）。execCommand 経路を固定する。
+        source = (JS_DIR / "inject.js").read_text(encoding="utf-8")
+        self.assertIn("execCommand('insertText'", source)
+        self.assertIn("no-send-target", source)
+        self.assertNotIn("KeyboardEvent('keydown'", source)
 
     def test_build_call_wraps_function_expression(self) -> None:
         """引数 1 個の関数式（delivery_probe / resubmit）は host ガード付きで
@@ -72,7 +83,7 @@ class ExtractJsTests(unittest.TestCase):
         self.assertEqual(call.count('"needle テキスト"'), 1, "引数は 1 回だけ埋め込まれる")
         self.assertTrue(call.startswith("(() => {"))
         self.assertTrue(call.rstrip().endswith("})()"))
-        for rel in ("delivery_probe.js", "resubmit.js"):
+        for rel in ("delivery_probe.js", "resubmit.js", "clear_draft.js"):
             source = bundle.get(rel)
             payload = source.split("\n", 1)[1]   # GENERATED ヘッダを除いた本体
             self.assertTrue(payload.lstrip().startswith("(needle) =>"),

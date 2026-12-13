@@ -6,6 +6,8 @@
   multimuse-ctl status
   multimuse-ctl send --to 2,3,4 '進捗を1行で報告してください' --wait 60
   printf '%s' "$MSG" | multimuse-ctl send --to 2,3,4 --stdin --wait 60
+  multimuse-ctl diagnose --panes 2,3,4      # 実DOM診断（本文なし）
+  multimuse-ctl clear-draft --to 2,3,4 '残った送信文'  # 完全一致時のみ消去
   multimuse-ctl wait <job_id> --timeout 60
   multimuse-ctl result <job_id>
   multimuse-ctl relay send --from 2 --to 3,4 --wait 60 '本文'   # GitHub 経由の any-to-any 中継
@@ -175,6 +177,12 @@ def build_parser() -> argparse.ArgumentParser:
     wait.add_argument("--timeout", type=_wait_seconds, default=60.0)
     wait.add_argument("--wait-for", choices=[P.UNTIL_REPLY, P.UNTIL_DELIVERY],
                       default=P.UNTIL_REPLY)
+    diagnose = sub.add_parser("diagnose", help="実DOM診断（入力種別・ボタン候補、本文なし）")
+    diagnose.add_argument("--panes", type=_panes, default=None, help="例: 2,3,4（既定は全ペイン）")
+    clear = sub.add_parser("clear-draft", help="入力欄が指定文と完全一致するときだけ消す")
+    clear.add_argument("--to", type=_panes, required=True, help="宛先ペイン（例: 2,3,4）")
+    clear.add_argument("text", nargs="?", help="消す文（--stdin なら標準入力から読む）")
+    clear.add_argument("--stdin", action="store_true", help="消す文を標準入力から読む")
     result = sub.add_parser("result", help="ジョブの現在の結果（待たない）")
     result.add_argument("job_id", nargs="?", help="省略時は直近のジョブ")
 
@@ -200,10 +208,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _read_text(args) -> str:
     if args.stdin and args.text is not None:
-        raise CtlFailure(P.EXIT_USAGE, "USAGE", "送信文は引数か --stdin のどちらかで指定します")
+        raise CtlFailure(P.EXIT_USAGE, "USAGE", "文は引数か --stdin のどちらかで指定します")
     text = sys.stdin.read() if args.stdin else args.text
     if not text or not text.strip():
-        raise CtlFailure(P.EXIT_USAGE, "USAGE", "送信文が空です")
+        raise CtlFailure(P.EXIT_USAGE, "USAGE", "文が空です")
     return text
 
 
@@ -214,10 +222,10 @@ def run(argv: list[str], gh_runner: Optional[W.GhRunner] = None) -> tuple[int, d
         return P.EXIT_OK, {"version": __version__, "protocol_version": P.PROTOCOL_VERSION}
     if args.command is None:
         raise CtlFailure(P.EXIT_USAGE, "USAGE", "コマンドを指定してください"
-                         "（ping / status / send / wait / result / relay）")
+                         "（ping / status / send / wait / result / diagnose / clear-draft / relay）")
     if args.command == "relay":   # ローカルソケットを使わない
         return run_relay(args, gh_runner or W.subprocess_gh_runner)
-    if args.command == "send":
+    if args.command in ("send", "clear-draft"):
         text = _read_text(args)
 
     conn = Connection()
@@ -229,6 +237,14 @@ def run(argv: list[str], gh_runner: Optional[W.GhRunner] = None) -> tuple[int, d
             if args.panes:
                 params["panes"] = args.panes
             return P.EXIT_OK, conn.call("status", params)
+        if args.command == "diagnose":
+            params = {"panes": args.panes} if args.panes else {}
+            return P.EXIT_OK, conn.call("diagnose", params)
+        if args.command == "clear-draft":
+            data = conn.call("clear_draft", {"to": args.to, "text": text})
+            panes = data.get("panes") or {}
+            ok = bool(panes) and all(p.get("ok") for p in panes.values())
+            return (P.EXIT_OK if ok else P.EXIT_REJECTED), data
         if args.command == "result":
             params = {"job_id": args.job_id} if args.job_id else {"latest": True}
             return P.EXIT_OK, conn.call("result", params)

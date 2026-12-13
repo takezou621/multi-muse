@@ -53,7 +53,8 @@
       signals.samples.push('dialog:' + labelOf(d).slice(0, 40));
     }
   }
-  const chatInputs = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""]')).filter(vis);
+  const chatInputs = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""]'))
+    .filter(vis).filter((el) => el.isContentEditable || (!el.disabled && !el.readOnly));
   signals.chatInputPresent = chatInputs.length > 0;
   if (signals.chatInputPresent) {
     const t = chatInputs[0];

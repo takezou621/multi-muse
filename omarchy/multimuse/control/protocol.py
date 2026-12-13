@@ -13,7 +13,7 @@ PROTOCOL_VERSION = 1
 MAX_LINE_BYTES = 1024 * 1024
 MAX_WAIT_SECONDS = 600.0
 
-OPS = ("ping", "status", "send", "wait", "result")
+OPS = ("ping", "status", "send", "wait", "result", "diagnose", "clear_draft")
 
 
 class ErrorCode:

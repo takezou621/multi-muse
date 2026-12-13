@@ -353,6 +353,20 @@ class Coordinator:
             return await self._run_broadcast(text, targets, track_as_task,
                                              require_empty_input, from_ui)
 
+    async def clear_draft(self, targets: list[PaneID], text: str):
+        """完全一致ドラフトの消去。submit_send の setup 区間と相互排他にし、
+        busy 判定から実行完了まで直列化する（配信競合 TOCTOU 防止）。
+        busy なら PanesBusy。"""
+        if self._send_setup_lock is None:
+            self._send_setup_lock = asyncio.Lock()
+        async with self._send_setup_lock:
+            busy = self.busy_panes(targets)
+            if busy:
+                raise PanesBusy(busy)
+            panes = [self._pane_by_id(pid) for pid in targets]
+            outcomes = await asyncio.gather(*(p.clear_draft(text) for p in panes))
+            return panes, outcomes
+
     async def _run_broadcast(self, text: str, targets: list[PaneID],
                              track_as_task: bool, require_empty_input: bool,
                              from_ui: bool) -> SendSubmission:

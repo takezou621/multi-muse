@@ -390,26 +390,52 @@ final class PaneController: NSObject {
                                                    from: Data(json.utf8)) {
             if !outcome.ok {
                 result = ChatInjector.SendResult(ok: false, reason: outcome.reason ?? "unknown")
-            } else if outcome.sendExecuted != true {
-                result = ChatInjector.SendResult(ok: false, reason: "send-not-executed")
             } else {
-                // チャット UI は送信後に非同期で入力欄をクリアする。少し待って事後確認する。
-                try? await Task.sleep(nanoseconds: 700_000_000)
+                var sendMethod = outcome.sendMethod
+                var sendExecuted = outcome.sendExecuted == true
+                if !sendExecuted {
+                    // 送信ボタンがまだ現れていない（入力反映の非同期レンダリング待ち）。
+                    // 少し待って host を再確認し、needle 照合つき resubmit で
+                    // クリックする（再注入しない）。
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    if !Task.isCancelled, await musePageState() == .muse,
+                       let rjson = await evaluateToString(ChatInjector.resubmitJS(needle: text), timeout: 5),
+                       let resub = try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self,
+                                                             from: Data(rjson.utf8)),
+                       resub.ok {
+                        sendMethod = resub.sendMethod
+                        sendExecuted = true
+                    }
+                }
                 if Task.isCancelled {
-                    result = ChatInjector.SendResult(ok: false, reason: "cancelled")
-                } else if let clearJSON = await evaluateToString(ChatInjector.confirmClearedJS, timeout: 5),
-                   let clear = try? JSONDecoder().decode(ChatInjector.ClearCheck.self,
-                                                         from: Data(clearJSON.utf8)),
-                   clear.present, !clear.empty {
-                    result = ChatInjector.SendResult(ok: false, reason: "send-not-confirmed",
-                                                     sendMethod: outcome.sendMethod,
+                    result = ChatInjector.SendResult(ok: false, reason: "cancelled",
+                                                     inputSelector: outcome.inputSelector,
+                                                     candidates: outcome.candidates ?? 0)
+                } else if !sendExecuted {
+                    // テキストは書き込み済みなので send-not-executed に正規化する
+                    // （delivery が未書き込みと誤認して再注入しないため）。
+                    result = ChatInjector.SendResult(ok: false, reason: "send-not-executed",
                                                      inputSelector: outcome.inputSelector,
                                                      candidates: outcome.candidates ?? 0)
                 } else {
-                    result = ChatInjector.SendResult(ok: true,
-                                                     sendMethod: outcome.sendMethod,
-                                                     inputSelector: outcome.inputSelector,
-                                                     candidates: outcome.candidates ?? 0)
+                    // チャット UI は送信後に非同期で入力欄をクリアする。少し待って事後確認する。
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    if Task.isCancelled {
+                        result = ChatInjector.SendResult(ok: false, reason: "cancelled")
+                    } else if let clearJSON = await evaluateToString(ChatInjector.confirmClearedJS, timeout: 5),
+                       let clear = try? JSONDecoder().decode(ChatInjector.ClearCheck.self,
+                                                             from: Data(clearJSON.utf8)),
+                       clear.present, !clear.empty {
+                        result = ChatInjector.SendResult(ok: false, reason: "send-not-confirmed",
+                                                         sendMethod: sendMethod,
+                                                         inputSelector: outcome.inputSelector,
+                                                         candidates: outcome.candidates ?? 0)
+                    } else {
+                        result = ChatInjector.SendResult(ok: true,
+                                                         sendMethod: sendMethod,
+                                                         inputSelector: outcome.inputSelector,
+                                                         candidates: outcome.candidates ?? 0)
+                    }
                 }
             }
         } else {

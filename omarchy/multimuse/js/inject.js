@@ -35,19 +35,38 @@
     input.focus();
     const sel = window.getSelection();
     if (sel && input.childNodes && input.childNodes.length) { sel.selectAllChildren(input); }
-    typed = document.execCommand('insertText', false, TEXT);
+    typed = document.activeElement === input
+      && document.execCommand('insertText', false, TEXT);
     if (!typed) {
       input.textContent = TEXT;
       typed = (input.innerText || input.textContent || '').indexOf(TEXT) !== -1;
     }
     input.dispatchEvent(new InputEvent('input', { bubbles: true, data: TEXT, inputType: 'insertText' }));
   } else {
-    const proto = input.tagName.toLowerCase() === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) { desc.set.call(input, TEXT); } else { input.value = TEXT; }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    typed = input.value === TEXT;
+    // 実 DOM（2026-12-13 実測）: 空欄時は送信ボタン自体が無く、React の
+    // 状態が更新されて初めて現れる。value の直接設定 + 合成 input では
+    // 状態が更新されず送信ボタンが現れなかったため、実編集パイプライン
+    // （beforeinput/input を伴う execCommand insertText）を第一選択にする。
+    try {
+      if (input.setSelectionRange) {
+        input.setSelectionRange(0, (input.value || '').length);
+      }
+    } catch (e) {}
+    const normNL = (s) => (s || '').replace(/\r\n?/g, '\n');
+    // execCommand はフォーカス要素へ作用するため、対象にフォーカスが
+    // あるときだけ使う（別要素への誤注入防止）
+    if (document.activeElement === input) {
+      try { typed = document.execCommand('insertText', false, TEXT); } catch (e) {}
+    }
+    if (!typed || normNL(input.value) !== normNL(TEXT)) {
+      const proto = input.tagName.toLowerCase() === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) { desc.set.call(input, TEXT); } else { input.value = TEXT; }
+      input.dispatchEvent(new InputEvent('input',
+        { bubbles: true, data: TEXT, inputType: 'insertText' }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    typed = normNL(input.value) === normNL(TEXT);
   }
   if (!typed) return JSON.stringify({ ok: false, reason: 'set-value-failed', candidates: inputs.length });
   const labelOf = (el) => {
@@ -56,35 +75,45 @@
     return ((el.textContent || '') + ' ' + a + ' ' + (el.title || '')).toLowerCase();
   };
   const btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'))
-    .filter(vis).filter((b) => !b.disabled);
-  // 「送信を停止」等の stop 系ラベルを除外してから送信ボタンを探す
-  const named = btns.filter((b) => {
+    .filter(vis).filter((b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+  // 入力欄近傍（コンポーザ内）を優先する。空欄時は送信ボタンが無く
+  // Attach / Dictate だけが並ぶ実 DOM（2026-12-13 実測）で誤クリックしない。
+  const ir = input.getBoundingClientRect();
+  const near = (b) => {
+    const r = b.getBoundingClientRect();
+    return r.right >= ir.left - 90 && r.left <= ir.right + 90
+      && r.bottom >= ir.top - 40 && r.top <= ir.bottom + 40;
+  };
+  const excluded = (l) => /stop|停止|中断|cancel|キャンセル|取り消|attach|添付|dictate|音声|microphone/.test(l);
+  const namedAll = btns.filter((b) => {
     const l = labelOf(b);
-    if (/stop|停止|中断|cancel|キャンセル|取り消/.test(l)) return false;
-    return /send|送信/.test(l);
+    return !excluded(l) && /send|送信/.test(l);
   });
+  const named = namedAll.filter(near);
   const formOf = input.closest ? input.closest('form') : null;
   const submit = btns.filter((b) => {
     const l = labelOf(b);
-    if (/stop|停止|中断|cancel|キャンセル|取り消/.test(l)) return false;
-    if (b.getAttribute('type') === 'submit') return true;
-    if (b.form && input.form && b.form === input.form) return true;
-    if (formOf && b.closest && b.closest('form') === formOf) return true;
-    return false;
+    if (excluded(l)) return false;
+    if (!near(b) && !(formOf && b.closest && b.closest('form') === formOf)) return false;
+    // form 内の type=button ツール類を誤クリックしない: 実 submit のみ
+    return b.getAttribute('type') === 'submit';
   });
-  let target = named.length > 0 ? named[0] : (submit.length > 0 ? submit[0] : null);
-  let method = 'button';
-  if (target) {
-    target.click();
-  } else {
-    method = 'enter';
-    const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
-    input.dispatchEvent(new KeyboardEvent('keydown', opts));
-    input.dispatchEvent(new KeyboardEvent('keypress', opts));
-    input.dispatchEvent(new KeyboardEvent('keyup', opts));
+  // ページ全体の send 系ボタン（Send feedback 等）へはフォールバックしない
+  let target = named.length > 0 ? named[0]
+    : (submit.length > 0 ? submit[0] : null);
+  if (!target) {
+    // 送信ボタンは入力状態の反映後に非同期で現れることがある。ここで
+    // 合成 Enter を送ると未反映の状態では改行だけが入る恐れがあるため、
+    // 送信未実行として返し、呼び出し側が少し待って resubmit する。
+    return JSON.stringify({
+      ok: true, sendExecuted: false, reason: 'no-send-target',
+      inputSelector: input.tagName.toLowerCase() + (input.isContentEditable ? '[contenteditable]' : ''),
+      candidates: inputs.length
+    });
   }
+  target.click();
   return JSON.stringify({
-    ok: true, sendExecuted: true, sendMethod: method,
+    ok: true, sendExecuted: true, sendMethod: 'button',
     inputSelector: input.tagName.toLowerCase() + (input.isContentEditable ? '[contenteditable]' : ''),
     candidates: inputs.length
   });

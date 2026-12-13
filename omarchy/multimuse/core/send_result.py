@@ -19,6 +19,7 @@ FAILURE_REASON_JP: dict[str, str] = {
     "js-mismatch": "JS 不整合のため送信しません（tools/extract_js.py で再生成してください）",
     "input-mismatch": "入力欄の内容が一致しないため再送しません",
     "no-send-target": "送信操作の対象が見つかりません",
+    "clear-failed": "入力欄を消去できませんでした",
     "pane-generating": "生成中のため送信を保留中",
     "pane-approval-waiting": "承認待ちのため送信を保留中",
     "pane-queued": "他の送信の完了を待っています",

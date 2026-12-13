@@ -24,6 +24,7 @@ from .jsbridge import JSBundle, JSBundleError
 from .session import PaneSession
 
 CONFIRM_WAIT_SECONDS = 0.7   # macOS 版と同じ「送信後のクリア待ち」
+SEND_TARGET_WAIT_SECONDS = 0.4  # 送信ボタン出現待ち（入力反映の非同期レンダリング）
 EVALUATE_TIMEOUT_SECONDS = 5.0   # delivery 系の評価タイムアウト（jsbridge と同じ値）
 
 
@@ -143,6 +144,46 @@ class PaneController:
         self.touch()
         return outcome
 
+    async def diagnose(self) -> dict:
+        """実 DOM 診断（本文なし）。host ガード付き diagnose.js の結果 dict。"""
+        import json as _json
+        if self._unavailable:
+            return {"ok": False, "reason": "pane-unavailable"}
+        check = await self._muse_page_check()
+        if check == link_policy.MusePageCheck.NOT_MUSE:
+            return {"ok": False, "reason": "not-muse-host"}
+        if check == link_policy.MusePageCheck.UNKNOWN:
+            return {"ok": False, "reason": "host-unknown"}
+        try:
+            js = self.bundle.guarded("diagnose.js")
+        except JSBundleError:
+            return {"ok": False, "reason": "js-mismatch"}
+        text = await self.evaluate_to_string(js)
+        try:
+            data = _json.loads(text) if text else None
+        except ValueError:
+            data = None
+        return data if isinstance(data, dict) else {"ok": False, "reason": "evaluate-failed"}
+
+    async def clear_draft(self, needle: str) -> ResubmitOutcome:
+        """入力欄が needle と完全一致するときだけ消す（ユーザーの下書き保護）。"""
+        async with self._inject_lock:
+            if self._unavailable:
+                return ResubmitOutcome(ok=False, reason="pane-unavailable")
+            try:
+                check = await self._muse_page_check()
+                if check == link_policy.MusePageCheck.NOT_MUSE:
+                    outcome = ResubmitOutcome(ok=False, reason="not-muse-host")
+                elif check == link_policy.MusePageCheck.UNKNOWN:
+                    outcome = ResubmitOutcome(ok=False, reason="host-unknown")
+                else:
+                    js = self.bundle.build_call("clear_draft.js", needle)
+                    outcome = ResubmitOutcome.parse(await self.evaluate_to_string(js))
+            except JSBundleError:
+                outcome = ResubmitOutcome(ok=False, reason="js-mismatch")
+        self.touch()
+        return outcome
+
     # ---- 注入 ----
 
     async def inject_text(self, text: str,
@@ -163,7 +204,7 @@ class PaneController:
     async def _perform_inject(self, text: str,
                               require_empty_input: bool) -> SendResult:
         # 0) 使う JS が揃っているか（途中で失敗して半端な注入にならないよう先に確認）
-        for rel in ("inject.js", "confirm_cleared.js"):
+        for rel in ("inject.js", "confirm_cleared.js", "resubmit.js"):
             self.bundle.get(rel)
 
         # 1) host 判定（Python 側）
@@ -188,8 +229,31 @@ class PaneController:
             return SendResult(ok=False, reason="evaluate-failed")
         if not outcome.ok:
             return SendResult(ok=False, reason=outcome.reason or "unknown")
+        send_method = outcome.send_method
         if outcome.send_executed is not True:
-            return SendResult(ok=False, reason="send-not-executed")
+            # 送信ボタンがまだ現れていない（入力反映待ち）。少し待って、
+            # needle 照合つき resubmit でクリックする（再注入はしない）。
+            try:
+                await asyncio.sleep(SEND_TARGET_WAIT_SECONDS)
+            except asyncio.CancelledError:
+                return SendResult(ok=False, reason="cancelled",
+                                  input_selector=outcome.input_selector,
+                                  candidates=outcome.candidates or 0)
+            if await self._muse_page_check() != link_policy.MusePageCheck.MUSE:
+                return SendResult(ok=False, reason="send-not-executed",
+                                  input_selector=outcome.input_selector,
+                                  candidates=outcome.candidates or 0)
+            js = self.bundle.build_call("resubmit.js", text)
+            resub = ResubmitOutcome.parse(await self.evaluate_to_string(js))
+            if not resub.ok:
+                # テキストは書き込み済み。input-mismatch 等を素通しすると
+                # delivery が未書き込みと誤認して即時再注入（二重送信）する。
+                reason = ("evaluate-failed" if resub.reason == "evaluate-failed"
+                          else "send-not-executed")
+                return SendResult(ok=False, reason=reason,
+                                  input_selector=outcome.input_selector,
+                                  candidates=outcome.candidates or 0)
+            send_method = resub.send_method
 
         # 4) チャット UI の非同期クリアを待つ
         try:
@@ -201,10 +265,10 @@ class PaneController:
         clear = await self._confirm_cleared()
         if clear is not None and clear.blocked:
             return SendResult(ok=False, reason="send-not-confirmed",
-                              send_method=outcome.send_method,
+                              send_method=send_method,
                               input_selector=outcome.input_selector,
                               candidates=outcome.candidates or 0)
-        return SendResult(ok=True, send_method=outcome.send_method,
+        return SendResult(ok=True, send_method=send_method,
                           input_selector=outcome.input_selector,
                           candidates=outcome.candidates or 0)
 

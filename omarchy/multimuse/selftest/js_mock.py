@@ -29,8 +29,9 @@ MOCK_TEXT = "セルフテスト送信メッセージ"
 # 件数が足りなくなるので、fail=0 でも PASS にしない。
 # 設計 §6.9 の 28 に、delivery probe の host ガード負例 1 件と userTotal
 # （強い階層のユーザー発言総数、blind 判定の基準）の検証 1 件、合成 GTK 入力
-# イベント（クリックでフォーカス、キーで文字入力）の検証 1 件を足して 31。
-EXPECTED_CHECKS = 31
+# イベント（クリックでフォーカス、キーで文字入力）の検証 1 件、React 型
+# コンポーザ・診断・clear-draft の 3 件を足して 34。
+EXPECTED_CHECKS = 34
 
 
 class _Checks:
@@ -385,6 +386,46 @@ def run_js_selftest(loop, paths) -> int:
                      and (not outcome2.ok) and outcome2.reason == "input-mismatch"
                      and count2 == "1",
                      f"got {outcome}/{count} {outcome2}/{count2}")
+
+        # React 型コンポーザ: 空欄時は送信ボタンが無く、実編集（execCommand）で
+        # 状態が更新されて非同期に現れる送信ボタンを resubmit 経路で押す
+        pane.load_html(_load("react_variant.html"), "https://muse.ai/mock-react")
+        ok = await _wait_signals(pane, lambda s: s.chat_input_present
+                                 and "mock-react" in s.url)
+        result = await pane.inject_text(MOCK_TEXT)
+        sent = await pane.evaluate_to_string("window.__lastSent || ''")
+        checks.check("react-composer-inject",
+                     ok and result.ok and sent == MOCK_TEXT,
+                     f"got {result.reason} sent={sent!r}")
+        # 診断: 本文を含まず入力種別と近傍ボタンだけを返す
+        diag = await pane.diagnose()
+        diag_text = _json.dumps(diag, ensure_ascii=False)
+        checks.check("diagnose-no-body",
+                     bool(diag and diag.get("ok")
+                          and diag["inputs"][0]["tag"] == "textarea"
+                          and any(b.get("ariaLabel") == "Dictate a message"
+                                  for b in diag["buttons"])
+                          and MOCK_TEXT not in diag_text),
+                     f"got {diag_text[:200]}")
+        # clear-draft: 実編集で React 状態を埋め（送信ボタン出現）、完全一致の
+        # ときだけ消して状態もクリアする（送信ボタンが消える）。不一致は残す。
+        await pane.evaluate_to_string(
+            "var t=document.getElementById('input'); t.focus();"
+            "document.execCommand('insertText', false, 'ユーザーの下書き'); 'ok'")
+        await asyncio.sleep(0.2)
+        outcome = await pane.clear_draft(MOCK_TEXT)
+        kept = await pane.evaluate_to_string("document.getElementById('input').value")
+        outcome2 = await pane.clear_draft("ユーザーの下書き")
+        await asyncio.sleep(0.2)
+        cleared = await pane.evaluate_to_string(
+            "document.getElementById('input').value + '|' +"
+            " document.getElementById('send').style.display + '|' +"
+            " String(window.__sendCount)")
+        checks.check("clear-draft-exact-only",
+                     (not outcome.ok) and outcome.reason == "input-mismatch"
+                     and kept == "ユーザーの下書き"
+                     and outcome2.ok and cleared == "|none|1",
+                     f"got {outcome}/{kept!r} {outcome2}/{cleared!r}")
 
         # probe（delivery）は host ガードで not-muse-host を返す
         pane.load_html(_load("delivery_variant.html"), "https://example.com/mock-external")

@@ -51,7 +51,9 @@ def map_signals(s: ProbeSignals) -> PaneState:
         return PaneState.APPROVAL_WAITING
     if s.stop_button or s.typing_indicator:
         return PaneState.GENERATING
-    if s.chat_input_present and s.send_button:
+    # 実 DOM（2026-12-13）: 空欄時は送信ボタン自体が無く Attach/Dictate のみ。
+    # チャット入力欄があり未ログイン/承認/生成中でなければ入力待ちとみなす。
+    if s.chat_input_present:
         return PaneState.IDLE
     return PaneState.UNKNOWN
 

@@ -41,13 +41,13 @@ class PaneStateProbeTests(unittest.TestCase):
         self.assertEqual(map_signals(ProbeSignals(typing_indicator=True)),
                          PaneState.GENERATING)
 
-    def test_idle_requires_input_and_send(self) -> None:
+    def test_idle_requires_chat_input(self) -> None:
         self.assertEqual(map_signals(ProbeSignals(chat_input_present=True,
                                                   send_button=True)),
                          PaneState.IDLE)
+        # 空欄時は送信ボタンが無い実 DOM でも、入力欄があれば入力待ち
         s = ProbeSignals(chat_input_present=True)
-        self.assertEqual(map_signals(s), PaneState.UNKNOWN,
-                         "送信ボタンが見えなければ不明（推測しない）")
+        self.assertEqual(map_signals(s), PaneState.IDLE)
         s2 = ProbeSignals(send_button=True)
         self.assertEqual(map_signals(s2), PaneState.UNKNOWN)
 

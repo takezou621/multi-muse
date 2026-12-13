@@ -297,4 +297,53 @@ public enum MockChatHTML {
     </body>
     </html>
     """
+
+    /// 実 muse.ai コンポーザ再現（2026-12-13 実機診断）: 空欄時は送信ボタンが無く
+    /// Attach / Dictate だけ。入力状態は信頼できる input イベント（実編集）でのみ
+    /// 更新され、送信ボタンは非同期レンダリングで少し遅れて現れる。value の直接
+    /// 設定 + 合成 input イベントでは状態が更新されず送信できない。
+    public static let reactVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock React Composer</title></head>
+    <body>
+    <div id="chat"></div>
+    <div id="composer">
+      <button aria-label="Attach file"></button>
+      <textarea id="input" aria-label="Message" placeholder="Message"></textarea>
+      <button id="dictate" aria-label="Dictate a message"></button>
+      <button id="send" aria-label="Send message" style="display:none"></button>
+    </div>
+    <script>
+    (function() {
+      window.__sendCount = 0;
+      var state = '';
+      var input = document.getElementById('input');
+      input.addEventListener('input', function(e) {
+        if (!e.isTrusted) { return; }
+        state = input.value;
+        setTimeout(function() {
+          document.getElementById('send').style.display = state ? '' : 'none';
+          document.getElementById('dictate').style.display = state ? 'none' : '';
+        }, 50);
+      });
+      document.getElementById('send').addEventListener('click', function() {
+        if (!state) { return; }
+        window.__sendCount++;
+        window.__lastSent = state;
+        var m = document.createElement('div');
+        m.setAttribute('data-role', 'user');
+        m.className = 'message user-message';
+        m.textContent = state;
+        document.getElementById('chat').appendChild(m);
+        state = '';
+        input.value = '';
+        document.getElementById('send').style.display = 'none';
+        document.getElementById('dictate').style.display = '';
+      });
+    })();
+    </script>
+    </body>
+    </html>
+    """
 }

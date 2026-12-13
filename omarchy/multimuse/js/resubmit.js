@@ -20,6 +20,13 @@
   const inputs = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""], input[type="text"], input[type="search"]'))
     .filter(vis).filter(editable);
   if (inputs.length === 0) return JSON.stringify({ ok: false, reason: 'no-input' });
+  const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+  inputs.sort((a, b) => {
+    const ka = a.tagName.toLowerCase() === 'textarea' || a.isContentEditable ? 1 : 0;
+    const kb = b.tagName.toLowerCase() === 'textarea' || b.isContentEditable ? 1 : 0;
+    if (ka !== kb) return kb - ka;
+    return area(b) - area(a);
+  });
   const SKIP = ' \t\n\r\f\v                 　​‌‍‎‏﻿>*_`#~|-';
   const fp = (s) => {
     const norm = (s || '').normalize('NFKC').toLowerCase();
@@ -41,26 +48,37 @@
     return ((el.textContent || '') + ' ' + a + ' ' + (el.title || '')).toLowerCase();
   };
   const btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'))
-    .filter(vis).filter((b) => !b.disabled);
-  const named = btns.filter((b) => {
+    .filter(vis).filter((b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+  // 入力欄近傍（コンポーザ内）を優先する。空欄時は送信ボタンが無く
+  // Attach / Dictate だけが並ぶ実 DOM（2026-12-13 実測）で誤クリックしない。
+  const ir = input.getBoundingClientRect();
+  const near = (b) => {
+    const r = b.getBoundingClientRect();
+    return r.right >= ir.left - 90 && r.left <= ir.right + 90
+      && r.bottom >= ir.top - 40 && r.top <= ir.bottom + 40;
+  };
+  const excluded = (l) => /stop|停止|中断|cancel|キャンセル|取り消|attach|添付|dictate|音声|microphone/.test(l);
+  const namedAll = btns.filter((b) => {
     const l = labelOf(b);
-    if (/stop|停止|中断|cancel|キャンセル|取り消/.test(l)) return false;
-    return /send|送信/.test(l);
+    return !excluded(l) && /send|送信/.test(l);
   });
+  const named = namedAll.filter(near);
   const formOf = input.closest ? input.closest('form') : null;
   const submit = btns.filter((b) => {
     const l = labelOf(b);
-    if (/stop|停止|中断|cancel|キャンセル|取り消/.test(l)) return false;
-    if (b.getAttribute('type') === 'submit') return true;
-    if (b.form && input.form && b.form === input.form) return true;
-    if (formOf && b.closest && b.closest('form') === formOf) return true;
-    return false;
+    if (excluded(l)) return false;
+    if (!near(b) && !(formOf && b.closest && b.closest('form') === formOf)) return false;
+    // form 内の type=button ツール類を誤クリックしない: 実 submit のみ
+    return b.getAttribute('type') === 'submit';
   });
-  const target = named.length > 0 ? named[0] : (submit.length > 0 ? submit[0] : null);
+  // ページ全体の send 系ボタン（Send feedback 等）へはフォールバックしない
+  const target = named.length > 0 ? named[0]
+    : (submit.length > 0 ? submit[0] : null);
   if (target) {
     target.click();
     return JSON.stringify({ ok: true, sendMethod: 'button' });
   }
+  input.focus();
   const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
   input.dispatchEvent(new KeyboardEvent('keydown', opts));
   input.dispatchEvent(new KeyboardEvent('keypress', opts));

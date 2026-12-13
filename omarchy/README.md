@@ -205,7 +205,7 @@ SSH でその PC にログインして `multimuse-ctl` を実行すれば、ブ�
    非対話 SSH で `~/.local/bin` が PATH に無い場合はフルパス
    `~/.local/bin/multimuse-ctl` で呼ぶ。
 
-ローカルの `multimuse-ctl status / send / wait / result` に `gh auth login` は不要
+ローカルの `multimuse-ctl status / send / wait / result / diagnose / clear-draft` に `gh auth login` は不要
 （gh は異常レポートの送信と、下記の any-to-any 中継だけに使う）。
 
 以後は毎回の手作業はいらない。アプリが起動していれば、SSH 越しのコマンドだけで
@@ -221,6 +221,8 @@ multimuse-ctl send --to 2 '...' --wait 30 --wait-for delivery          # 到達�
 multimuse-ctl send --to 2 '...'                        # 受理だけ返す（job_id を後で wait）
 multimuse-ctl wait <job_id> --timeout 60               # 再送せずに結果だけ待ち直す
 multimuse-ctl result [<job_id>]                        # 現在の結果（省略時は直近のジョブ）
+multimuse-ctl diagnose --panes 2,3,4                   # 実DOM診断（入力種別・近傍ボタン、本文なし）
+multimuse-ctl clear-draft --to 2,3,4 '残った送信文'    # 入力欄が完全一致するときだけ消去
 # 別の PC から 1 分以内の相互応答を機械的に検証する例
 ssh evo 'multimuse-ctl send --to 2,3,4 "OKとだけ返答して" --wait 60' > result.json; echo "exit=$?"
 jq '.data.panes[] | {pane, phase, reacted_at, reply_text, delivery_issue}' result.json
@@ -246,7 +248,7 @@ jq '.data.panes[] | {pane, phase, reacted_at, reply_text, delivery_issue}' resul
 | 2 | 引数・要求の誤り（ペイン番号が 1〜4 以外、空の送信文、存在しない job_id など） |
 | 3 | 接続できない（アプリが起動していない・別ユーザーで実行している） |
 | 4 | 認証失敗（トークンが読めない・一致しない、接続元 UID がアプリと違う） |
-| 5 | 送信を拒否した（宛先に到達確認中の配信か返信待ちのタスクがある。何も送っていない） |
+| 5 | 拒否した（宛先に到達確認中の配信か返信待ちのタスクがある／`clear-draft` が不一致で消さなかった） |
 | 10 | 一部だけ目標に到達（残りは未達・失敗・待機時間切れ） |
 | 11 | 1 件も到達せず、全宛先が未達・失敗で確定 |
 | 12 | 1 件も到達しないまま `--wait` の時間切れ（`wait <job_id>` で待ち直せる） |
@@ -303,6 +305,8 @@ AF_UNIX のストリームソケットに UTF-8 の JSON を 1 行ずつ送る�
 | `send` | `to`（1〜4 の配列）, `text` | ジョブのスナップショット（即時に返す） |
 | `wait` | `job_id`, `timeout`（0〜600 秒）, `until`（`reply` / `delivery`） | スナップショット + `wait_timed_out` |
 | `result` | `job_id` または `latest: true` | スナップショット |
+| `diagnose` | `panes`（省略で全部） | `panes[n]`: 入力要素種別・近傍ボタン候補（本文なし。近傍ボタンのラベル最大 40〜80 文字は含む） |
+| `clear_draft` | `to`, `text` | `panes[n]`: `ok`, `reason`（入力欄が完全一致するときだけ消去。配信進行中は `PANE_BUSY`） |
 
 エラーコード: `UNAUTHORIZED` `BAD_REQUEST` `UNKNOWN_OP` `JOB_NOT_FOUND` `PANE_BUSY`
 `INTERNAL_ERROR`。ジョブは直近 100 件をアプリのメモリに保持する（再起動で消える）。

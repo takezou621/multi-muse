@@ -365,7 +365,10 @@ final class ChatInjectorParseTests: XCTestCase {
     func testJSEmbedsText() {
         let js = ChatInjector.js(text: "TEST123")
         XCTAssertTrue(js.contains("TEST123"))
-        XCTAssertTrue(js.contains("insertText"))
-        XCTAssertTrue(js.contains("KeyboardEvent"))
+        XCTAssertTrue(js.contains("execCommand('insertText'"))
+        // 送信ボタン未出現時は合成 Enter を送らず、呼び出し側の resubmit に委ねる
+        XCTAssertTrue(js.contains("no-send-target"))
+        XCTAssertFalse(js.contains("KeyboardEvent"))
+        XCTAssertTrue(ChatInjector.resubmitFunction.contains("KeyboardEvent"))
     }
 }
