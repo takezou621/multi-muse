@@ -79,4 +79,7 @@ cat /tmp/mm-verify/selftest.json
 echo "== selftest: JS mock (injection / probe / extraction) =="
 run_with_timeout 90 "$BIN" -MMSelfTestJS builtin
 
+echo "== selftest: delivery loop timing (mock + production timing) =="
+run_with_timeout 300 "$BIN" -MMSelfTestDelivery builtin
+
 echo "== verify.sh done =="

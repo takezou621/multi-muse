@@ -17,15 +17,25 @@ public struct TaskEntry: Codable, Equatable, Sendable {
     /// 生成を観測できずフォールバック判定で完了にした場合 true（推定完了）。
     /// 旧データとの互換のため Optional（nil = 通常完了）。
     public var viaFallback: Bool?
+    /// 到達確認で未達になったときの理由（deliveryNote）。旧データとの互換のため Optional。
+    public var deliveryNote: String?
+    /// delivery が実際に送信した時刻。タスクの完了判定（pollingCanComplete /
+    /// fallbackTimingSatisfied）の「送信以降」の基準にする。送信していない
+    /// （delivery が待機中・進行中）は nil で、そのエントリは完了判定から外す。
+    /// 旧データとの互換のため Optional。
+    public var lastSentAt: Date?
 
     public init(pane: PaneID, status: PaneTaskStatus, answer: String? = nil,
-                finishedAt: Date? = nil, baseline: String? = nil, viaFallback: Bool? = nil) {
+                finishedAt: Date? = nil, baseline: String? = nil, viaFallback: Bool? = nil,
+                deliveryNote: String? = nil, lastSentAt: Date? = nil) {
         self.pane = pane
         self.status = status
         self.answer = answer
         self.finishedAt = finishedAt
         self.baseline = baseline
         self.viaFallback = viaFallback
+        self.deliveryNote = deliveryNote
+        self.lastSentAt = lastSentAt
     }
 }
 
@@ -165,5 +175,35 @@ public enum TaskTracker {
             changed.append(record.entries[i].pane)
         }
         return changed
+    }
+
+    /// 到達確認 delivery をタスク記録に結び付ける（バッチ → タスク、なければ
+    /// pending の最新タスク）。タスク配信（.task）以外の delivery
+    /// （broadcast・nudge・relay・manualResend）は pending タスクの検索に使わない:
+    /// batch に紐付かない無関係な delivery の終端が pending タスクの状態を変えない
+    /// ようにする。手動再送（.manualResend）も検索対象から外す: 未達文の再送は
+    /// タスクに紐付かない（N-2）。batchID なしで検索すると、そのペインの無関係な
+    /// pending タスクを failed にしてしまう。元のタスク配信が未達になった時点で
+    /// entry は failed 記録済みなので、再送の成否をタスクに反映する経路は不要。
+    public static func deliveryTaskRecordID(records: [TaskRecord], pane: PaneID,
+                                            batchTaskRecordID: UUID?,
+                                            origin: DeliveryOrigin) -> UUID? {
+        if let batchTaskRecordID { return batchTaskRecordID }
+        guard origin == .task else { return nil }
+        return records.first(where: { record in
+            record.entries.contains { $0.pane == pane && $0.status == .pending }
+        })?.id
+    }
+
+    /// タスク完了判定の「送信以降」の基準時刻。delivery が実際に送信した時刻
+    /// （entry.lastSentAt）を優先する。nil のとき、そのペインに delivery が存在
+    /// しない（旧データ・再起動後などで送信時刻が残っていない）エントリだけ
+    /// record.sentAt で代替する。delivery がまだ走っている（送信待ち）エントリは
+    /// 判定から外すため nil を返す。
+    public static func completionSentAt(entryLastSentAt: Date?, recordSentAt: Date,
+                                        deliveryRunning: Bool) -> Date? {
+        if let recorded = entryLastSentAt { return recorded }
+        if deliveryRunning { return nil }
+        return recordSentAt
     }
 }

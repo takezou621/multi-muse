@@ -205,4 +205,96 @@ public enum MockChatHTML {
     </body>
     </html>
     """
+
+    /// 到達確認の時間計測用モック（設計 §7.2）。location.search の ?mode= で挙動を替える。
+    /// - 共通: 送信の受理で #chat に data-role="user" の発言を描画し、0.8 秒後に
+    ///   停止ボタンを 2 秒表示してからアシスタントの返答を追加する。受理数は
+    ///   window.__sendCount に記録する。ユーザー発言は standard と違い #chat に描画し、
+    ///   返答は assistant 要素の中に送信文を含む（probe のアシスタント除外を検証する）。
+    /// - この文字列は extract_js で Swift エスケープ解釈されるため、JS 内に
+    ///   バックスラッシュを書かないこと。
+    public static let deliveryVariant: String = """
+    <!doctype html>
+    <html lang="ja">
+    <head><meta charset="utf-8"><title>Mock Delivery</title></head>
+    <body>
+    <div id="chat"></div>
+    <div id="composer">
+      <textarea id="input" placeholder="メッセージを入力"></textarea>
+      <button id="send" aria-label="送信" type="submit">送信</button>
+      <button id="stop" aria-label="停止" style="display:none">停止</button>
+    </div>
+    <div id="modal" role="dialog" style="display:none">
+      <h2>実行しますか？</h2>
+      <button>確認</button>
+      <button>キャンセル</button>
+    </div>
+    <script>
+    (function() {
+      var params = new URLSearchParams(location.search);
+      var mode = params.get('mode') || 'normal';
+      window.__sendCount = 0;
+      if (mode === 'approval') {
+        document.getElementById('modal').style.display = '';
+      }
+      if (mode === 'late-composer') {
+        document.getElementById('composer').style.display = 'none';
+        setTimeout(function() {
+          document.getElementById('composer').style.display = '';
+        }, 10000);
+      }
+      var sent = null;
+      function renderUser(text) {
+        var m = document.createElement('div');
+        m.setAttribute('data-role', 'user');
+        m.className = 'message user-message';
+        m.textContent = text;
+        document.getElementById('chat').appendChild(m);
+      }
+      function generate() {
+        setTimeout(function() {
+          document.getElementById('stop').style.display = '';
+          document.getElementById('send').style.display = 'none';
+          setTimeout(function() {
+            document.getElementById('stop').style.display = 'none';
+            document.getElementById('send').style.display = '';
+            var r = document.createElement('div');
+            r.setAttribute('data-role', 'assistant');
+            r.className = 'message assistant markdown-body';
+            r.textContent = 'MOCK_REPLY: ' + sent + ' についての応答です。';
+            document.getElementById('chat').appendChild(r);
+          }, 2000);
+        }, 800);
+      }
+      function accept(text) {
+        window.__sendCount++;
+        sent = text;
+        document.getElementById('input').value = '';
+        if (mode === 'silent') { renderUser(text); return; }
+        if (mode === 'no-render') { generate(); return; }
+        if (mode === 'late-render') {
+          setTimeout(function() { renderUser(text); generate(); }, 6000);
+          return;
+        }
+        renderUser(text);
+        generate();
+      }
+      var firstClickDone = false;
+      document.getElementById('send').addEventListener('click', function() {
+        if (mode === 'no-submit') { return; }
+        if (mode === 'ignore-first-click' && !firstClickDone) { firstClickDone = true; return; }
+        var text = document.getElementById('input').value;
+        if (!text) { return; }
+        if (mode === 'drop-first' && window.__sendCount === 0) {
+          window.__sendCount++;
+          document.getElementById('input').value = '';
+          return;
+        }
+        accept(text);
+      });
+    })();
+    </script>
+    </body>
+    </html>
+    """
 }

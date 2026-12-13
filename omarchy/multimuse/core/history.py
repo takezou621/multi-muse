@@ -17,10 +17,11 @@ from typing import Any, Optional
 from uuid import UUID, uuid4
 
 from ..panes import PaneID
+from .delivery import DeliveryOrigin
 from .state import PaneState
 from .tasks import PaneTaskStatus
 
-KINDS = ("send", "answer", "stateChange", "nudge", "relay", "taskUpdate", "download")
+KINDS = ("send", "answer", "stateChange", "nudge", "relay", "taskUpdate", "delivery", "download")
 
 # macOS 版の基準日（Core Data / NSDate reference date）。互換読み取り用。
 _SWIFT_REFERENCE = datetime(2001, 1, 1)
@@ -93,12 +94,23 @@ class HistoryRecord:
         return cls(kind="download", timestamp=timestamp or datetime.now(), payload={
             "filename": filename, "path": path, "ok": ok, "error": error})
 
+    @classmethod
+    def make_delivery(cls, pane: PaneID, origin: str, outcome: str,
+                      attempts: int, resubmits: int, elapsed: float,
+                      note: Optional[str] = None,
+                      timestamp: Optional[datetime] = None) -> "HistoryRecord":
+        """到達確認の終端 1 件（macOS 版の .delivery と同じ payload 形式）。"""
+        return cls(kind="delivery", timestamp=timestamp or datetime.now(), payload={
+            "pane": pane.value, "origin": origin, "outcome": outcome,
+            "attempts": attempts, "resubmits": resubmits, "elapsed": elapsed,
+            "note": note})
+
     # ---- 表示 ----
 
     def kind_name(self) -> str:
         return {"send": "送信", "answer": "回答", "stateChange": "状態",
                 "nudge": "ナッジ", "relay": "転送", "taskUpdate": "タスク",
-                "download": "ダウンロード"}[self.kind]
+                "delivery": "到達", "download": "ダウンロード"}[self.kind]
 
     def summary(self) -> str:
         p = self.payload
@@ -124,6 +136,17 @@ class HistoryRecord:
                     f"（{p.get('characters')} 文字{auto}）{note}")
         if self.kind == "taskUpdate":
             return f"{p.get('pane')}号 タスク状態: {p.get('status')}"
+        if self.kind == "delivery":
+            origin = _origin_jp(p.get("origin", ""))
+            resubmits = p.get("resubmits", 0) or 0
+            extra = f"・再送クリック {resubmits} 回" if resubmits else ""
+            if p.get("outcome") == "delivered":
+                s = (f"{p.get('pane')}号 到達確認: 到達（{p.get('note') or ''}、"
+                     f"{p.get('elapsed', 0):.1f} 秒、{origin}）{extra}")
+                return s
+            s = (f"{p.get('pane')}号 到達確認: 未達（{p.get('note') or '理由不明'}、"
+                 f"注入 {p.get('attempts', 0)} 回、{p.get('elapsed', 0):.1f} 秒、{origin}）{extra}")
+            return s
         if self.kind == "download":
             if p.get("ok"):
                 return f"ダウンロード完了: {p.get('filename')} → {p.get('path')}"
@@ -197,6 +220,13 @@ def decode(text: str) -> list[HistoryRecord]:
 
 
 _TIME_FMT = "%Y-%m-%d %H:%M:%S"
+
+
+def _origin_jp(origin: str) -> str:
+    try:
+        return DeliveryOrigin(origin).japanese
+    except ValueError:
+        return origin
 
 
 def markdown(records: list[HistoryRecord]) -> str:

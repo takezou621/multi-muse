@@ -31,7 +31,7 @@ class ExtractJsTests(unittest.TestCase):
     def test_manifest_matches_files(self) -> None:
         manifest = json.loads((JS_DIR / "MANIFEST.json").read_text(encoding="utf-8"))
         files = manifest.get("files", {})
-        self.assertGreaterEqual(len(files), 13)
+        self.assertGreaterEqual(len(files), 16)
         for rel, meta in files.items():
             content = (JS_DIR / rel).read_text(encoding="utf-8")
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -59,6 +59,24 @@ class ExtractJsTests(unittest.TestCase):
         # probe は全ホストで動く（未ログイン判定に必要）: ガードを付けない
         probe = bundle.get("probe.js")
         self.assertNotIn("not-muse-host", probe)
+
+    def test_build_call_wraps_function_expression(self) -> None:
+        """引数 1 個の関数式（delivery_probe / resubmit）は host ガード付きで
+        JSON 1 回分の引数で呼び出される（設計 §6.2）。"""
+        from multimuse.web.jsbridge import JSBundle
+        bundle = JSBundle(JS_DIR)
+        self.assertTrue(bundle.ok, f"mismatch: {bundle.mismatched}")
+        call = bundle.build_call("delivery_probe.js", "needle テキスト")
+        self.assertIn("'not-muse-host'", call)
+        self.assertIn('"needle テキスト"', call)
+        self.assertEqual(call.count('"needle テキスト"'), 1, "引数は 1 回だけ埋め込まれる")
+        self.assertTrue(call.startswith("(() => {"))
+        self.assertTrue(call.rstrip().endswith("})()"))
+        for rel in ("delivery_probe.js", "resubmit.js"):
+            source = bundle.get(rel)
+            payload = source.split("\n", 1)[1]   # GENERATED ヘッダを除いた本体
+            self.assertTrue(payload.lstrip().startswith("(needle) =>"),
+                            f"{rel} は引数 1 個の関数式で始まること")
 
 
 class StaticHygieneTests(unittest.TestCase):

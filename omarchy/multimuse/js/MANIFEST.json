@@ -66,6 +66,21 @@
    "source": "Sources/MultiMuseCore/MockChatHTML.swift",
    "symbol": "MockChatHTML.stateGeneratingVariant",
    "sha256": "1d72a312977b63766be22ab2af680438e6b408d091a75f9edc38178bc30c9656"
+  },
+  "delivery_probe.js": {
+   "source": "Sources/MultiMuseCore/DeliveryProbe.swift",
+   "symbol": "DeliveryProbe.jsFunction",
+   "sha256": "ccd00f17ecc78616ac8bc47157d303cc2fe65d34c2962b4541b4f4983e0eea9f"
+  },
+  "resubmit.js": {
+   "source": "Sources/MultiMuseCore/ChatInjector.swift",
+   "symbol": "ChatInjector.resubmitFunction",
+   "sha256": "1f1947bc81c8204abdf01fc4707b98efb4de85744d9b6afd394e01aeb50c4d3a"
+  },
+  "fixtures/delivery_variant.html": {
+   "source": "Sources/MultiMuseCore/MockChatHTML.swift",
+   "symbol": "MockChatHTML.deliveryVariant",
+   "sha256": "0b6085a7922f3655840a1af212d41201351515db9f7dca73bab1d0439f9da009"
   }
  }
 }

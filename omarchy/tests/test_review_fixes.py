@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -232,7 +233,7 @@ class _FakeNotifier:
 class _FakePane:
     """Coordinator が触る属性だけを持つ PaneController の代役。"""
 
-    def __init__(self, config, signal_plan=None, inject_result=None):
+    def __init__(self, config, signal_plan=None, inject_result=None, probe_result=None):
         from multimuse.core.nudge import NudgeConfig, NudgeScheduler
         self.config = config
         self.state = PaneState.UNKNOWN
@@ -246,10 +247,13 @@ class _FakePane:
         self.idle_since = None
         self.last_activity_at = datetime.now()
         self.unavailable = False
+        self.is_loading = False
         self._probe_seq = 0
         self.applied_probe_seq = 0
         self.signal_plan = list(signal_plan or [])   # [(delay, ProbeSignals)]
         self.inject_result = inject_result
+        self.probe_result = probe_result             # probe_delivery が返す結果
+        self.resubmit_result = None                  # resubmit が返す結果
         self.inject_calls: list[tuple[str, bool]] = []
         self.extraction = None        # extract_latest_response が返す ExtractionResult
         self.on_extract = None        # 抽出時に呼ぶフック（呼び出し順の検査用）
@@ -265,9 +269,19 @@ class _FakePane:
         return self._probe_seq
 
     async def probe_signals(self):
+        if not self.signal_plan:
+            return None
         delay, signals = self.signal_plan.pop(0)
         await asyncio.sleep(delay)
         return signals
+
+    async def probe_delivery(self, needle):
+        await asyncio.sleep(0)
+        return self.probe_result
+
+    async def resubmit(self, needle):
+        await asyncio.sleep(0)
+        return self.resubmit_result
 
     async def inject_text(self, text, require_empty_input=False):
         self.inject_calls.append((text, require_empty_input))
@@ -289,6 +303,17 @@ class CoordinatorTests(_TmpCase):
         self.notifier = _FakeNotifier()
         self.make = lambda panes: Coordinator(panes, self.stores, self.notifier, self.loop)
 
+    def tearDown(self) -> None:
+        # delivery ループなどのバックグラウンドタスクを止めてからループを閉じる
+        async def drain() -> None:
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for t in tasks:
+                t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        self.loop.run_until_complete(drain())
+        super().tearDown()
+
     def test_tick_exception_keeps_timer_alive(self) -> None:
         coordinator = self.make([])
 
@@ -299,6 +324,49 @@ class CoordinatorTests(_TmpCase):
         self.assertTrue(coordinator._on_tick())
         self.assertTrue(coordinator._on_tick())
         self.assertEqual(coordinator._tick_errors, 2)
+
+    def test_tick_calls_delivery_watchdog(self) -> None:
+        """1 秒 tick から到達確認の watchdog が呼ばれる（deadline の二重化）。"""
+        coordinator = self.make([_FakePane(PANE_CONFIGS[0])])
+        seen: list[float] = []
+        coordinator.deliveries.watchdog = lambda now: seen.append(now)
+        coordinator._tick()
+        self.assertEqual(len(seen), 1)
+
+    def test_finish_batch_summary_reads_finish_snapshots(self) -> None:
+        """M2 回帰: バッチの未達理由サマリは終端時に保存した finish_snapshots から
+        読む。同ペインの後続 delivery が deliveries[pid] を上書きしていても
+        サマリの理由が狂わない。"""
+        from multimuse.core.delivery import (DeliveryIssue, DeliveryPhase,
+                                             DeliverySnapshot)
+        pane = _FakePane(PANE_CONFIGS[0])
+        coordinator = self.make([pane])
+        summaries: list[str] = []
+        coordinator.ui.send_summary = summaries.append
+        batch = {
+            "text": "テスト", "targets": [pane.config.id], "task_record_id": None,
+            "pending_first_injection": set(), "pre_injection_failure": False,
+            "pending_finish": set(),
+            # このペインは「生成中のため保留」で未達終端した
+            "finish_snapshots": {pane.config.id: DeliverySnapshot(
+                id="d1", pane=pane.config.id, origin="broadcast", batch_id=None,
+                phase=DeliveryPhase.UNDELIVERED, issue=DeliveryIssue.GENERATING,
+                attempts=0, resubmits=0, elapsed=55.0, t_appear=None, t_react=None,
+                appearance_verified=False, duplicate_suspected=False, reacted=False,
+                finished_at=None, last_sent_at=None)},
+        }
+        # 後続 delivery が同ペインのスナップショットを「別画面」で上書きした状態を再現
+        coordinator.deliveries.deliveries[pane.config.id] = DeliverySnapshot(
+            id="d2", pane=pane.config.id, origin="broadcast", batch_id=None,
+            phase=DeliveryPhase.UNDELIVERED, issue=DeliveryIssue.OFF_CHAT,
+            attempts=0, resubmits=0, elapsed=3.0, t_appear=None, t_react=None,
+            appearance_verified=False, duplicate_suspected=False, reacted=False,
+            finished_at=None, last_sent_at=None)
+        coordinator._finish_delivery_batch(batch)
+        self.assertTrue(any("生成中" in s for s in summaries),
+                        f"finish_snapshots の理由でサマリを組む: {summaries}")
+        self.assertFalse(any("別画面" in s for s in summaries),
+                         "上書き後の deliveries[pid] を読まない")
 
     def test_concurrent_probes_notify_once(self) -> None:
         pane = _FakePane(PANE_CONFIGS[1],
@@ -327,14 +395,32 @@ class CoordinatorTests(_TmpCase):
         self.loop.run_until_complete(both())
 
     def test_nudge_protects_draft_and_records_skip(self) -> None:
-        from multimuse.core.send_result import SendResult
+        """ナッジは delivery 経路で下書きを保護する（require_empty_input=True）。"""
+        from multimuse.core.delivery import DeliveryOrigin, DeliveryProbeResult
         pane = _FakePane(PANE_CONFIGS[2],
-                         inject_result=SendResult(ok=False, reason="input-not-empty"))
+                         probe_result=DeliveryProbeResult(ok=True, input_present=True,
+                                                          input_empty=False,
+                                                          input_has_needle=False))
         coordinator = self.make([pane])
-        self.loop.run_until_complete(coordinator._send_nudge(pane, "催促", 1, 3))
-        self.assertEqual(pane.inject_calls, [("催促", True)])
-        self.assertIn("見送り", self.stores.history.records[-1].summary())
-        self.assertIn("見送り", pane.status_message or "")
+
+        async def drive() -> None:
+            coordinator.deliveries.start(pane, "催促", DeliveryOrigin.NUDGE,
+                                         require_empty_input=True)
+            await asyncio.sleep(0.2)   # 最初の観測（下書き検知）を回す
+            # deadline を強制して終端させる（実時間 55 秒を待たない）
+            coordinator.deliveries.watchdog(time.monotonic() + 60)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                snapshot = coordinator.deliveries.deliveries.get(pane.config.id)
+                if snapshot is None or not snapshot.phase.is_running:
+                    break
+                await asyncio.sleep(0.05)
+
+        self.loop.run_until_complete(drive())
+        self.assertEqual(pane.inject_calls, [], "下書きがあるため注入しない")
+        delivery_records = [r for r in self.stores.history.records if r.kind == "delivery"]
+        self.assertTrue(any("下書きあり" in r.summary() for r in delivery_records),
+                        [r.summary() for r in delivery_records])
 
     # ---- N2: タスク baseline ----
 
@@ -388,6 +474,270 @@ class CoordinatorTests(_TmpCase):
     def test_unknown_baseline_is_not_completed_by_polling(self) -> None:
         entry = self._stale_idle_task(None)
         self.assertEqual(entry.status, PaneTaskStatus.PENDING)
+
+    def test_polling_completion_uses_last_sent_at(self) -> None:
+        """N1 回帰: 完了判定の「送信以降」は delivery が実際に送信した時刻
+        （last_sent_at）を基準にする。delivery が待機で遅れている間に前の回答を
+        生んだ生成が観測されても誤完了しない。"""
+        from datetime import timedelta
+        from multimuse.core.extract import ExtractionResult
+        pane = _FakePane(PANE_CONFIGS[0])
+        pane.state = PaneState.IDLE
+        now = datetime.now()
+        # record.sent_at = 30 秒前、last_sent_at（実際の送信）= 5 秒前、
+        # 生成は 10 秒前（＝ delivery の送信より前の生成）
+        pane.last_generating_at = now - timedelta(seconds=10)
+        pane.idle_since = now - timedelta(seconds=5)
+        pane.extraction = ExtractionResult(ok=True, text="前の生成の回答")
+        coordinator = self.make([pane])
+        record = coordinator.tasks.begin("質問", [pane.config.id],
+                                         sent_at=now - timedelta(seconds=30))
+        record.entries[0].baseline = "前の回答の baseline"
+        record.entries[0].last_sent_at = now - timedelta(seconds=5)
+        self.loop.run_until_complete(coordinator._process_pending_tasks())
+        self.assertEqual(record.entries[0].status, PaneTaskStatus.PENDING,
+                         "last_sent_at 以降に生成を観測していないため誤完了しない")
+
+    def test_polling_completion_after_last_sent_at(self) -> None:
+        """last_sent_at 以降に生成を観測した場合は従来どおり完了する（正例）。"""
+        from datetime import timedelta
+        from multimuse.core.extract import ExtractionResult
+        pane = _FakePane(PANE_CONFIGS[0])
+        pane.state = PaneState.IDLE
+        now = datetime.now()
+        pane.last_generating_at = now - timedelta(seconds=4)
+        pane.idle_since = now - timedelta(seconds=5)
+        pane.extraction = ExtractionResult(ok=True, text="新しい回答です。")
+        coordinator = self.make([pane])
+        record = coordinator.tasks.begin("質問", [pane.config.id],
+                                         sent_at=now - timedelta(seconds=30))
+        record.entries[0].baseline = "前の回答の baseline"
+        record.entries[0].last_sent_at = now - timedelta(seconds=5)
+        self.loop.run_until_complete(coordinator._process_pending_tasks())
+        self.assertEqual(record.entries[0].status, PaneTaskStatus.DONE)
+        self.assertEqual(record.entries[0].answer, "新しい回答です。")
+
+    def test_polling_completion_skips_entry_not_sent_yet(self) -> None:
+        """N1 回帰: まだ送信していないエントリ（last_sent_at == None、delivery が
+        待機中・進行中）は完了判定から外す。record.sent_at を代用すると待機中に
+        前の回答を生んだ生成で誤完了する。"""
+        from datetime import timedelta
+        from multimuse.core.extract import ExtractionResult
+        pane = _FakePane(PANE_CONFIGS[0])
+        pane.state = PaneState.IDLE
+        now = datetime.now()
+        pane.last_generating_at = now - timedelta(seconds=4)
+        pane.idle_since = now - timedelta(seconds=5)
+        pane.extraction = ExtractionResult(ok=True, text="前の生成の回答")
+        coordinator = self.make([pane])
+        record = coordinator.tasks.begin("質問", [pane.config.id],
+                                         sent_at=now - timedelta(seconds=30))
+        record.entries[0].baseline = "前の回答の baseline"
+        self.assertIsNone(record.entries[0].last_sent_at)
+        # delivery がそのペインで走っている（送信待ち）状態を再現する
+        coordinator.deliveries._running_pane[pane.config.id] = "delivery-x"
+        self.loop.run_until_complete(coordinator._process_pending_tasks())
+        self.assertEqual(record.entries[0].status, PaneTaskStatus.PENDING,
+                         "delivery が走っている（送信待ち）エントリは完了判定から外れる")
+
+    def test_polling_completion_falls_back_to_record_sent_at_without_delivery(self) -> None:
+        """L-a 回帰: last_sent_at がなく delivery も走っていないエントリは
+        record.sent_at を「送信以降」の基準にして完了判定する。旧データ・
+        delivery が消えたエントリが pending のまま固まるのを防ぐ。"""
+        from datetime import timedelta
+        from multimuse.core.extract import ExtractionResult
+        pane = _FakePane(PANE_CONFIGS[0])
+        pane.state = PaneState.IDLE
+        now = datetime.now()
+        # record.sent_at = 30 秒前、生成は 10 秒前（送信以降）、idle は 5 秒継続
+        pane.last_generating_at = now - timedelta(seconds=10)
+        pane.idle_since = now - timedelta(seconds=5)
+        pane.extraction = ExtractionResult(ok=True, text="新しい回答です。")
+        coordinator = self.make([pane])
+        record = coordinator.tasks.begin("質問", [pane.config.id],
+                                         sent_at=now - timedelta(seconds=30))
+        record.entries[0].baseline = "前の回答の baseline"
+        self.assertIsNone(record.entries[0].last_sent_at)
+        self.assertFalse(coordinator.deliveries.has_delivery(pane.config.id))
+        self.loop.run_until_complete(coordinator._process_pending_tasks())
+        self.assertEqual(record.entries[0].status, PaneTaskStatus.DONE,
+                         "delivery が走っていないので record.sent_at で判定する")
+
+    def test_broadcast_rejects_duplicate_text_in_flight(self) -> None:
+        """H3 回帰: 同じテキストのバッチが進行中のとき、連打した send_broadcast
+        が弾かれること（同じ文の二重送信防止）。プリセット送信も同じ入口を通る。"""
+        from multimuse.core.send_result import SendResult
+        pane = _FakePane(PANE_CONFIGS[0],
+                         inject_result=SendResult(ok=True, send_method="button"))
+        coordinator = self.make([pane])
+        targets = [pane.config.id]
+
+        async def run() -> None:
+            await coordinator.send_broadcast("同じ文", targets, False)
+            await coordinator.send_broadcast("同じ文", targets, False)   # 連打
+
+        self.loop.run_until_complete(run())
+        in_flight = [d for d in coordinator.deliveries._active.values()
+                     if d.text == "同じ文"]
+        self.assertEqual(len(in_flight), 1,
+                         "同じテキストのバッチが進行中なら 2 回目は start しない")
+
+    def test_first_injection_clears_broadcast_text(self) -> None:
+        """M4 回帰: バッチ内の全ペインで最初の注入が終わったとき、送信したテキスト
+        で clear_broadcast_text が呼ばれる。注入前に失敗したペインがあるときは
+        呼ばれない（macOS 版と同じタイミング）。"""
+        from multimuse.core.send_result import SendResult
+        sent = SendResult(ok=True, send_method="button")
+        p1 = _FakePane(PANE_CONFIGS[0], inject_result=sent)
+        p2 = _FakePane(PANE_CONFIGS[1], inject_result=sent)
+        coordinator = self.make([p1, p2])
+        cleared: list[str] = []
+        coordinator.ui.clear_broadcast_text = cleared.append
+
+        async def run() -> None:
+            await coordinator.send_broadcast("本文", [p1.config.id, p2.config.id], False)
+            await asyncio.sleep(0.3)   # 最初の注入を回す
+
+        self.loop.run_until_complete(run())
+        self.assertEqual(cleared, ["本文"])
+
+    def test_pre_injection_failure_keeps_broadcast_text(self) -> None:
+        from multimuse.core.send_result import SendResult
+        ok = SendResult(ok=True, send_method="button")
+        p1 = _FakePane(PANE_CONFIGS[0],
+                       inject_result=SendResult(ok=False, reason="no-input"))
+        p2 = _FakePane(PANE_CONFIGS[1], inject_result=ok)
+        coordinator = self.make([p1, p2])
+        cleared: list[str] = []
+        coordinator.ui.clear_broadcast_text = cleared.append
+
+        async def run() -> None:
+            await coordinator.send_broadcast("本文", [p1.config.id, p2.config.id], False)
+            await asyncio.sleep(0.3)
+
+        self.loop.run_until_complete(run())
+        self.assertEqual(cleared, [],
+                         "注入前に失敗したペインがあるときは本文を消さない")
+
+    def test_relay_evaluate_failed_records_attempt_and_does_not_defer(self) -> None:
+        """M-1 回帰: relay の最初の注入が evaluate-failed（書き込みの成否不明）でも
+        書き込み済みの可能性があるとして delivery を止めず・relay を再試行（defer）
+        せず確定記録（record_attempt）をする。注入の直後に relay を再試行すると
+        二重送信につながる。"""
+        from multimuse.core.extract import ExtractionResult
+        from multimuse.core.send_result import SendResult
+        source = _FakePane(PANE_CONFIGS[1])
+        source.extraction = ExtractionResult(ok=True, text="転送する応答")
+        destination = _FakePane(PANE_CONFIGS[0],
+                                signal_plan=[(0, IDLE_SIGNALS)],
+                                inject_result=SendResult(ok=False, reason="evaluate-failed"))
+        coordinator = self.make([destination, source])
+
+        async def run() -> None:
+            await coordinator.relay(source.config.id, destination.config.id,
+                                    auto=True, generating=datetime.now())
+
+        self.loop.run_until_complete(run())
+        self.assertEqual(len(destination.inject_calls), 1, "注入は 1 回だけ")
+        self.assertIn(source.config.id, coordinator.relay_guard.last_relay_at,
+                      "確定記録（record_attempt）をする")
+        self.assertNotIn(source.config.id, coordinator.relay_guard.deferral_count,
+                         "見送り回数を数えない（defer しない）")
+        self.assertNotIn(destination.config.id, coordinator.relay_guard.deferred_until,
+                         "クールダウンを置かない（defer しない）")
+        self.assertTrue(coordinator._relay_delivery_context,
+                        "delivery を止めず文脈を残す（未達なら履歴に残る）")
+
+    def test_relay_wrote_result_keeps_delivery_and_does_not_defer(self) -> None:
+        """対比: send-not-confirmed（書き込み済み）も従来どおり delivery に任せ、
+        defer しない。evaluate-failed と同じ経路を通ることの確認。"""
+        from multimuse.core.extract import ExtractionResult
+        from multimuse.core.send_result import SendResult
+        source = _FakePane(PANE_CONFIGS[1])
+        source.extraction = ExtractionResult(ok=True, text="転送する応答")
+        destination = _FakePane(PANE_CONFIGS[0],
+                                signal_plan=[(0, IDLE_SIGNALS)],
+                                inject_result=SendResult(ok=False, reason="send-not-confirmed"))
+        coordinator = self.make([destination, source])
+
+        async def run() -> None:
+            await coordinator.relay(source.config.id, destination.config.id,
+                                    auto=True, generating=datetime.now())
+
+        self.loop.run_until_complete(run())
+        self.assertEqual(len(destination.inject_calls), 1)
+        self.assertIn(source.config.id, coordinator.relay_guard.last_relay_at)
+        self.assertNotIn(source.config.id, coordinator.relay_guard.deferral_count)
+        self.assertTrue(coordinator._relay_delivery_context)
+
+    def test_relay_queued_wait_does_not_count_toward_deferral_limit(self) -> None:
+        """N-1 回帰: relay の見送り（delivery の実行待ち pane-queued）は上限カウント
+        の対象外。キュー待ちは deadline を消費せず、キューが進めば必ず実行される。
+        見送り reason を日本語文（failure_reason_jp）で relay_guard.defer に渡す旧実装
+        だと除外判定に一致せずカウントされ、このテストは落ちる。判定には reason
+        コードを渡すこと。キュー待ちが「承認待ち」と誤表示される問題もここで直る。"""
+        from multimuse.core.delivery import DeliveryOrigin
+        from multimuse.core.extract import ExtractionResult
+        from multimuse.core.send_result import SendResult
+        source = _FakePane(PANE_CONFIGS[1])
+        source.extraction = ExtractionResult(ok=True, text="転送する応答")
+        destination = _FakePane(PANE_CONFIGS[0],
+                                signal_plan=[(0, IDLE_SIGNALS)],
+                                inject_result=SendResult(ok=True, send_method="button"))
+        destination.probe_result = None   # 先の delivery を注入なしで実行中のまま保つ
+        coordinator = self.make([destination, source])
+
+        async def run() -> None:
+            # 転送先ペインで delivery を 1 件実行させておき、relay をキュー待ちにする
+            coordinator.deliveries.start(destination, "先の送信", DeliveryOrigin.BROADCAST,
+                                         require_empty_input=False)
+            await asyncio.sleep(0.1)
+            await coordinator.relay(source.config.id, destination.config.id,
+                                    auto=True, generating=datetime.now())
+
+        self.loop.run_until_complete(run())
+        self.assertNotIn(source.config.id, coordinator.relay_guard.deferral_count,
+                         "実行待ち（pane-queued）は上限カウントの対象外")
+        self.assertIn(destination.config.id, coordinator.relay_guard.deferred_until,
+                      "クールダウンは効く（8 秒後に再試行する）")
+        self.assertEqual(
+            destination.status_message,
+            "転送を見送り: 他の送信の完了を待っています",
+            "キュー待ちの表示は実行待ちの文言（「承認待ち」と誤表示しない）")
+
+    def test_relay_approval_waiting_counts_toward_deferral_limit(self) -> None:
+        """N-1b 回帰: 承認待ちの見送り（pane-approval-waiting）は上限カウントの対象。
+        承認待ちはユーザーの承認まで解消しないため、実行待ちと同じ「数えない」扱いに
+        すると relay が無限再試行する。旧 pane-busy コードを渡す実装だと除外判定に
+        一致してカウントされず、このテストは落ちる。"""
+        from multimuse.core.delivery import DeliveryProbeResult
+        from multimuse.core.extract import ExtractionResult
+        from multimuse.core.send_result import SendResult
+        source = _FakePane(PANE_CONFIGS[1])
+        source.extraction = ExtractionResult(ok=True, text="転送する応答")
+        destination = _FakePane(PANE_CONFIGS[0],
+                                signal_plan=[(0, IDLE_SIGNALS)],
+                                inject_result=SendResult(ok=True, send_method="button"))
+        # 注入前の待機として承認待ちを観測させる（state は probe で上書きされない）
+        destination.state = PaneState.APPROVAL_WAITING
+        destination.probe_result = DeliveryProbeResult(ok=True, input_present=True,
+                                                       input_empty=True)
+        coordinator = self.make([destination, source])
+
+        async def run() -> None:
+            await coordinator.relay(source.config.id, destination.config.id,
+                                    auto=True, generating=datetime.now())
+            await asyncio.sleep(0.1)
+
+        self.loop.run_until_complete(run())
+        self.assertEqual(coordinator.relay_guard.deferral_count.get(source.config.id, 0), 1,
+                         "承認待ちは上限カウントの対象")
+        self.assertEqual(
+            destination.status_message,
+            "転送を見送り: 承認待ちのため送信を保留中",
+            "承認待ちの表示は承認待ちの文言（実行待ちと混同しない）")
+        self.assertNotIn(source.config.id, coordinator.relay_guard.last_relay_at,
+                         "見送りは確定記録（record_attempt）しない")
 
 
 # ---- downloads（gi 必須）----

@@ -196,6 +196,128 @@ final class TaskTrackerTests: XCTestCase {
                                                             sentText: sent),
                        "送信文だけで構成")
     }
+
+    /// 到達確認用の新フィールド（deliveryNote / lastSentAt）を持たない旧データとの互換。
+    func testTaskEntryDecodesLegacyJSONWithoutDeliveryFields() throws {
+        let json = """
+        {"id":"11111111-1111-1111-1111-111111111111","text":"質問","sentAt":0,"timeoutSeconds":600,
+         "entries":[{"pane":2,"status":"pending","answer":null,"finishedAt":null,
+                     "baseline":"前回の回答","viaFallback":null}],"label":null}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            Date(timeIntervalSinceReferenceDate: try decoder.singleValueContainer().decode(Double.self))
+        }
+        let record = try XCTUnwrap(try? decoder.decode(TaskRecord.self, from: Data(json.utf8)))
+        XCTAssertEqual(record.entries.count, 1)
+        XCTAssertNil(record.entries[0].deliveryNote)
+        XCTAssertNil(record.entries[0].lastSentAt)
+        XCTAssertEqual(record.entries[0].pane, .p2)
+    }
+
+    /// 新フィールド付きの往復。
+    func testTaskEntryDeliveryFieldsRoundTrip() throws {
+        let sentAt = Date(timeIntervalSinceReferenceDate: 500)
+        let entry = TaskEntry(pane: .p3, status: .failed, deliveryNote: "承認待ちのため送信を保留中",
+                              lastSentAt: sentAt)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(date.timeIntervalSinceReferenceDate)
+        }
+        let data = try encoder.encode(TaskRecord(text: "質問", sentAt: Date(timeIntervalSinceReferenceDate: 0),
+                                                 timeoutSeconds: 600, entries: [entry]))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            Date(timeIntervalSinceReferenceDate: try decoder.singleValueContainer().decode(Double.self))
+        }
+        let record = try XCTUnwrap(try? decoder.decode(TaskRecord.self, from: data))
+        XCTAssertEqual(record.entries[0].deliveryNote, "承認待ちのため送信を保留中")
+        XCTAssertEqual(record.entries[0].lastSentAt, sentAt)
+    }
+
+    /// N1 回帰: タスク完了判定の「送信以降」の基準について。
+    /// 終端判定時刻（誤った deliveredAt の値）を基準にすると、短い生成では生成観測が
+    /// 判定時刻より前になり pollingCanComplete はいつまでも真にならない。実際に
+    /// 送信した時刻（delivery の lastSentAt）を基準にすれば真になる。
+    func testPollingCompletionBasisIsActualSendTime() {
+        let now = Date()
+        let lastGeneratingAt = now.addingTimeInterval(-10)   // 生成は 10 秒前に観測
+        let idleSince = now.addingTimeInterval(-5)
+        // 基準を終端判定時刻（旧実装が deliveredAt に入れた値）にすると偽
+        XCTAssertFalse(TaskTracker.pollingCanComplete(state: .idle,
+                                                      lastGeneratingAt: lastGeneratingAt,
+                                                      idleSince: idleSince,
+                                                      sentAt: now, now: now),
+                       "生成観測が判定時刻より前のため、判定時刻基準では真にならない")
+        // 実際の送信時刻（lastSentAt）を基準にすれば真
+        XCTAssertTrue(TaskTracker.pollingCanComplete(state: .idle,
+                                                     lastGeneratingAt: lastGeneratingAt,
+                                                     idleSince: idleSince,
+                                                     sentAt: now.addingTimeInterval(-12), now: now),
+                      "実際の送信（12 秒前）以降の生成（10 秒前）なので真")
+    }
+
+    /// N1 回帰: まだ送信していないエントリ（lastSentAt == nil）は完了判定から外す。
+    /// record.sentAt を代用すると、delivery が待機中の間に前の回答を生んだ生成で
+    /// 誤完了する。判定関数自体は lastSentAt を要求する形で呼び出し側が外す。
+    func testPollingCompletionRequiresPostSendGeneration() {
+        let now = Date()
+        // 生成は送信より前に観測されたもの（待機中の前回の生成）
+        XCTAssertFalse(TaskTracker.pollingCanComplete(state: .idle,
+                                                      lastGeneratingAt: now.addingTimeInterval(-30),
+                                                      idleSince: now.addingTimeInterval(-5),
+                                                      sentAt: now.addingTimeInterval(-12), now: now),
+                       "送信以降の生成を観測していないため偽")
+    }
+
+    /// L-a 回帰: 完了判定の「送信以降」の基準。lastSentAt を優先し、nil でも
+    /// delivery が走っていなければ record.sentAt で代替、delivery が走っていれば
+    /// 判定から外す（nil）。
+    func testCompletionSentAtFallbacksToRecordSentAt() {
+        let sent = Date(timeIntervalSinceReferenceDate: 1_000)
+        let entrySent = sent.addingTimeInterval(5)
+        XCTAssertEqual(TaskTracker.completionSentAt(entryLastSentAt: entrySent,
+                                                    recordSentAt: sent, deliveryRunning: false),
+                       entrySent, "lastSentAt を優先する")
+        XCTAssertEqual(TaskTracker.completionSentAt(entryLastSentAt: nil,
+                                                    recordSentAt: sent, deliveryRunning: false),
+                       sent, "delivery がなければ record.sentAt で代替する")
+        XCTAssertNil(TaskTracker.completionSentAt(entryLastSentAt: nil,
+                                                  recordSentAt: sent, deliveryRunning: true),
+                     "delivery がまだ走っていれば判定から外す")
+    }
+
+    /// L-b 回帰: delivery をタスクに結び付ける判定。batch の紐付けは origin に
+    /// よらず優先し、pending タスクの検索はタスク配信（task）に限る。
+    /// 無関係な delivery（broadcast・nudge・relay）の終端が pending タスクの状態を
+    /// 変えないようにする。手動再送（manualResend）も検索対象から外す
+    /// （N-2 回帰: 未達文の再送が batchID なしで pending タスクを failed にしない）。
+    func testDeliveryTaskRecordIDLimitsFallbackToTaskOrigin() {
+        let sentAt = Date(timeIntervalSinceReferenceDate: 0)
+        let record = TaskRecord(text: "報告", sentAt: sentAt, timeoutSeconds: 600,
+                                entries: [TaskEntry(pane: .p1, status: .pending),
+                                          TaskEntry(pane: .p2, status: .pending)])
+        let records = [record]
+        // batch に紐付く場合は origin に限らず使う（一斉送信がタスク追跡で始まったもの）
+        XCTAssertEqual(TaskTracker.deliveryTaskRecordID(records: records, pane: .p1,
+                                                        batchTaskRecordID: record.id,
+                                                        origin: .broadcast),
+                       record.id)
+        // batch なしのタスク配信は pending タスクを検索してよい
+        XCTAssertEqual(TaskTracker.deliveryTaskRecordID(records: records, pane: .p1,
+                                                        batchTaskRecordID: nil, origin: .task),
+                       record.id)
+        // 無関係な origin（手動再送を含む）は pending タスクを検索しない
+        for origin in [DeliveryOrigin.broadcast, .nudge, .relay, .manualResend] {
+            XCTAssertNil(TaskTracker.deliveryTaskRecordID(records: records, pane: .p1,
+                                                          batchTaskRecordID: nil, origin: origin),
+                         "\(origin) の delivery はタスクに紐付けない")
+        }
+        // タスク配信でも対象ペインの pending エントリがなければ nil
+        XCTAssertNil(TaskTracker.deliveryTaskRecordID(records: records, pane: .p3,
+                                                      batchTaskRecordID: nil, origin: .task))
+    }
 }
 
 final class PresetCodecTests: XCTestCase {

@@ -15,7 +15,6 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gtk  # noqa: E402
 
 from ..core.presets import Preset
-from ..core.send_result import SendResult
 from ..panes import ALL_PANES, PaneID
 
 _SEND_KEYS = (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
@@ -43,7 +42,7 @@ class BroadcastBar(Gtk.Box):
         self._result_labels: dict[PaneID, Gtk.Label] = {}
         self._on_send = on_send
         self._on_preset_send = on_preset_send
-        self._last_results: dict[PaneID, SendResult] = {}
+        self._delivery_results: dict = {}
         self._track_as_task = Gtk.CheckButton(label="タスクとして記録")
         self._fallback_button: Optional[Gtk.Button] = None
 
@@ -219,21 +218,41 @@ class BroadcastBar(Gtk.Box):
 
     # ---- 結果表示 ----
 
-    def set_send_results(self, results: dict[PaneID, SendResult]) -> None:
-        self._last_results = results
+    def set_delivery_results(self, deliveries: dict) -> None:
+        """到達確認のスナップショット（ui フック）。注入結果より優先して表示する。"""
+        self._delivery_results = deliveries
+        self._render_results()
+
+    def _render_results(self) -> None:
+        """ドットは delivery の局面から決める（灰=確認中、緑=到達、赤=未達）。"""
+        any_visible = False
         for pid, label in self._result_labels.items():
-            result = results.get(pid)
-            if result is None:
+            snapshot = self._delivery_results.get(pid)
+            if snapshot is None:
                 label.hide()
                 continue
-            color = "#4e9a06" if result.ok else "#cc0000"
-            tip = (f"送信成功（{result.method_label}）" if result.ok
-                   else (result.failure_reason_jp or "失敗"))
+            from ..core.delivery import DeliveryPhase
+            if snapshot.phase == DeliveryPhase.DELIVERED:
+                color = "#4e9a06"
+                tip = (f"到達（{'表示・反応あり' if snapshot.appearance_verified else '反応のみ'}、"
+                       f"{int(snapshot.elapsed)}秒、注入{snapshot.attempts}回）")
+            elif snapshot.phase == DeliveryPhase.UNDELIVERED:
+                color = "#cc0000"
+                issue = snapshot.issue
+                tip = (f"未達: {issue.japanese if issue else '理由不明'}"
+                       f"（{int(snapshot.elapsed)}秒、注入{snapshot.attempts}回）")
+            else:
+                color = "#9a9996"
+                issue = snapshot.issue
+                tip = (f"到達確認中{('・' + issue.japanese) if issue else ''}"
+                       f"（{int(snapshot.elapsed)}秒、注入{snapshot.attempts}回）")
             label.set_markup(f'<span color="{color}" size="8000">●</span>'
                              f'<span size="8000"> {pid.label}</span>')
             label.set_tooltip_text(tip)
             label.show()
-        self._result_row.show_all()
+            any_visible = True
+        if any_visible:
+            self._result_row.show_all()
 
     def set_summary(self, text: str) -> None:
         self._summary.set_text(text)

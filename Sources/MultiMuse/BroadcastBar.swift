@@ -99,7 +99,24 @@ struct BroadcastBarView: View {
     private var resultRow: some View {
         HStack(spacing: 8) {
             ForEach(PaneID.allCases, id: \.rawValue) { id in
-                if let result = coordination.lastSendResults[id] {
+                // delivery の局面を優先（灰=確認中、緑=到達、赤=未達）。なければ注入結果。
+                if let snapshot = coordination.deliveries.deliveries[id] {
+                    let color: Color = {
+                        switch snapshot.phase {
+                        case .delivered: return .green
+                        case .undelivered: return .red
+                        default: return .secondary
+                        }
+                    }()
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(color)
+                            .frame(width: 7, height: 7)
+                        Text("\(id.rawValue)号")
+                            .font(.system(size: 10))
+                    }
+                    .help(deliveryHelp(snapshot))
+                } else if let result = coordination.lastSendResults[id] {
                     HStack(spacing: 3) {
                         Circle()
                             .fill(result.ok ? Color.green : Color.red)
@@ -119,7 +136,19 @@ struct BroadcastBarView: View {
             }
             Spacer()
         }
-        .frame(height: coordination.lastSendResults.isEmpty && coordination.clipboardFallbackText == nil ? 0 : 16)
+        .frame(height: (coordination.lastSendResults.isEmpty && coordination.deliveries.deliveries.isEmpty)
+                && coordination.clipboardFallbackText == nil ? 0 : 16)
+    }
+
+    private func deliveryHelp(_ snapshot: Delivery.Snapshot) -> String {
+        switch snapshot.phase {
+        case .delivered:
+            return "到達（\(snapshot.appearanceVerified ? "表示・反応あり" : "反応のみ")、\(Int(snapshot.elapsed))秒、注入\(snapshot.attempts)回）"
+        case .undelivered:
+            return "未達: \(snapshot.issue?.japanese ?? "理由不明")（\(Int(snapshot.elapsed))秒、注入\(snapshot.attempts)回）"
+        default:
+            return "到達確認中\(snapshot.issue.map { "・\($0.japanese)" } ?? "")（\(Int(snapshot.elapsed))秒、注入\(snapshot.attempts)回）"
+        }
     }
 
     private func targetBinding(_ id: PaneID) -> Binding<Bool> {

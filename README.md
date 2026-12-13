@@ -87,6 +87,36 @@ scripts/make-dmg.sh         # リリースビルド + .app + ad-hoc 署名 → D
 - 「タスクとして記録」を有効にすると送信がタスクになり、各ペインの生成完了後に回答を自動
   取得して「タスク結果…」パネルに横並びで表示します（タイムアウト 10 分）。
 
+### 到達確認（送った後の自動リトライと未達通知）
+- 送信後、各ペインで「会話への出現」と「反応の開始（生成・承認待ち・新着応答）」を
+  delivery probe で監視し、**確認できるまで自動リトライ / 再送します**
+  （注入は最大 3 回、入力欄に残った送信文のクリック再送は最大 2 回）。
+- **55 秒で理由付きの「未達」を通知**します（未ログイン / 承認待ち / 生成中 / 別画面 /
+  読み込み中 / 下書きあり / 注入失敗 / 送信ボタン不明 / 会話に表示されない / 反応なし 等）。
+  沈黙の失敗は作りません。成功時に通知は出しません。
+- **二重送信の防止**: 出現または反応を観測したら再注入しません。再送は「出現なし・反応なし・
+  入力欄に残っていない」場合のみ。それでも二重になった場合は「二重送信の疑い」として
+  履歴と通知に残します。同じテキストのバッチが到達確認中のときは、同じ文の再送信
+  （送信の連打・プリセットの連続実行）を弾きます。
+  ただし出現検知の強い階層（ユーザー発言セレクタ）が会話のユーザー発言を 1 件も
+  捉えられていない（検出器が実機の DOM に合っていない）ときは、再注入が二重送信に
+  なる危険があるため再注入せず反応の観測だけを続け、deadline の 55 秒で未達通知に
+  します（既存会話で検出器が機能している場合は通常どおり再注入します）。
+- **送信欄のクリアは最初の注入が揃ったとき**: 送信ボタン直後ではなく、バッチ内の全ペインで
+  最初の注入が終わった時点で、送信したテキストと一致する本文だけを消します
+  （その間に書いた別の下書きは消えません）。
+- 進行中はラベルバーに「📨 確認中 n/3」と待機理由、成功は「✓ 届いた・反応あり」
+  （10 秒表示）、未達は「⚠ 未達: 理由」でクリックすると**再送 / クリップボードへコピー**を
+  選べます。未達は Dock バッジにも数えます。
+- 履歴には終端 1 件を「到達」として記録します（例: `2号 到達確認: 未達（承認待ち、注入 1 回、
+  55.0 秒、ブロードキャスト）`）。タスクの失敗にも理由が入ります。
+- **動作の変更点**: ナッジも下書き保護（入力欄に下書きがあるときは注入せず保留）になりました。
+  ブロードキャストは**生成中のペインへは即時に注入せず待ちます**（生成完了後に注入、
+  deadline の 55 秒を超える長い生成は「生成中のため送信を保留中」の未達通知になり、
+  ラベルバーの再送で対応してください）。
+- 検証: `-MMSelfTestDelivery builtin`（モックで全シナリオの t_appear / t_react / t_final を
+  実測、`scripts/verify.sh` が実行）。
+
 ### プリセット
 - 1 クリックで選択ペインへ送信できる定型文。「プリセット編集…」で追加・編集・削除ができ、
   `~/Library/Application Support/MultiMuse/presets.json` に保存されます。
@@ -112,7 +142,7 @@ scripts/make-dmg.sh         # リリースビルド + .app + ad-hoc 署名 → D
   転送先の下書き保護チェックを通って実行されます。
 
 ### ローカル履歴
-- 送信・回答・状態変化・ナッジ・転送を
+- 送信・回答・状態変化・ナッジ・転送・**到達**を
   `~/Library/Application Support/MultiMuse/history.jsonl` に追記保存。
   「履歴…」パネルで閲覧し、Markdown でエクスポート（保存パネル）できます。
   外部サービスへの送信は一切ありません。
@@ -169,8 +199,10 @@ Sources/MultiMuseCore/            UI に依存しない純粋ロジック（テ�
   LinkPolicy.swift                  新規ウィンドウの開き先判定
   DownloadNaming.swift              ダウンロードのユニーク命名
   PaneStateProbe.swift              状態プローブ JS + 状態マッピング
-  ChatInjector.swift                チャット入力への注入 + 送信 JS
+  ChatInjector.swift                チャット入力への注入 + 送信 JS + 再送クリック JS
+  DeliveryProbe.swift               出現・反応を観測する delivery probe JS
   ResponseExtractor.swift           直近応答の抽出 + 引用転送文
+  DeliveryTracker.swift             到達確認の状態機械（リトライ・再送・未達理由）
   NudgeScheduler.swift              自動ナッジの純粋スケジューラ
   TaskTracker.swift                 タスク収集の状態遷移
   HistoryRecord.swift               履歴レコード + JSONL/Markdown
@@ -183,6 +215,7 @@ Sources/MultiMuse/                アプリ本体
   PaneContainerView.swift / LabelBar.swift / NudgePopover.swift
   WebDelegate.swift / PopupWindowController.swift / DownloadCoordinator.swift
   CoordinationController.swift      一斉送信・ナッジ・転送・タスク・通知の統括
+  DeliveryCoordinator.swift         ペインごとの到達確認ループ（deadline の watchdog 含む）
   BroadcastBar.swift / ResultsPanel.swift / Panels.swift
   Stores.swift                      プリセット/履歴ストア
   DebugHooks.swift                  検証フック（スナップショット・自己テスト）

@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Optional
 
 from ..core import link_policy
+from ..core.delivery import DeliveryProbeResult
 from ..core.extract import ExtractionResult, parse_extraction
 from ..core.nudge import NudgeConfig, NudgeScheduler
-from ..core.send_result import ClearCheck, InjectionOutcome, SendResult
+from ..core.send_result import ClearCheck, InjectionOutcome, ResubmitOutcome, SendResult
 from ..core.state import PaneState, decode_signals, map_signals
 from ..core.state import ProbeSignals
 from ..panes import HOME_URL, PaneConfig
@@ -23,6 +24,7 @@ from .jsbridge import JSBundle, JSBundleError
 from .session import PaneSession
 
 CONFIRM_WAIT_SECONDS = 0.7   # macOS 版と同じ「送信後のクリア待ち」
+EVALUATE_TIMEOUT_SECONDS = 5.0   # delivery 系の評価タイムアウト（jsbridge と同じ値）
 
 
 class PaneController:
@@ -107,6 +109,37 @@ class PaneController:
         signals = await self.probe_signals()
         self.state = PaneState.UNKNOWN if signals is None else map_signals(signals)
         return self.state
+
+    async def probe_delivery(self, needle: str) -> Optional[DeliveryProbeResult]:
+        """delivery probe を実行して出現・反応の観測を返す（到達確認ループ用）。
+        評価に失敗した場合は None（観測不能として扱う）。JS 不整合（生成物が
+        MANIFEST と一致しない）は ok=False reason=js-mismatch を返し、状態機械が
+        注入せずに即時の jsMismatch 未達にできるようにする。"""
+        try:
+            js = self.bundle.build_call("delivery_probe.js", needle)
+        except JSBundleError:
+            return DeliveryProbeResult(ok=False, reason="js-mismatch")
+        return DeliveryProbeResult.parse(await self.evaluate_to_string(js))
+
+    async def resubmit(self, needle: str) -> ResubmitOutcome:
+        """入力欄に残った送信文を送り直す（クリックのみ。書き込みはしない）。
+        注入と同じ直列化（_inject_lock）に乗せ、キュー内で host 判定を通してから実行する。"""
+        async with self._inject_lock:
+            if self._unavailable:
+                return ResubmitOutcome(ok=False, reason="pane-unavailable")
+            try:
+                check = await self._muse_page_check()
+                if check == link_policy.MusePageCheck.NOT_MUSE:
+                    outcome = ResubmitOutcome(ok=False, reason="not-muse-host")
+                elif check == link_policy.MusePageCheck.UNKNOWN:
+                    outcome = ResubmitOutcome(ok=False, reason="host-unknown")
+                else:
+                    js = self.bundle.build_call("resubmit.js", needle)
+                    outcome = ResubmitOutcome.parse(await self.evaluate_to_string(js))
+            except JSBundleError:
+                outcome = ResubmitOutcome(ok=False, reason="js-mismatch")
+        self.touch()
+        return outcome
 
     # ---- 注入 ----
 

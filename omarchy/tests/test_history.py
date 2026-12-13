@@ -27,6 +27,10 @@ class HistoryRecordTests(unittest.TestCase):
             HistoryRecord.make_relay(PaneID(2), PaneID(1), 80, True, None),
             HistoryRecord.make_task_update(__import__("uuid").uuid4(), PaneID(1),
                                             PaneTaskStatus.DONE),
+            HistoryRecord.make_delivery(PaneID(2), "broadcast", "delivered",
+                                        1, 0, 2.4, "表示・反応あり"),
+            HistoryRecord.make_delivery(PaneID(3), "nudge", "undelivered",
+                                        1, 2, 55.0, "承認待ち"),
         ]
         jsonl = "\n".join(encode_line(r) for r in records)
         self.assertIn("\n", jsonl, "JSONL は行で分かれる")
@@ -77,6 +81,24 @@ class HistoryRecordTests(unittest.TestCase):
         ng = HistoryRecord.make_download("report.pdf", "/tmp/x/report.pdf", False,
                                          "network")
         self.assertIn("ダウンロード失敗", ng.summary())
+
+    def test_delivery_summary_and_roundtrip(self) -> None:
+        """到達確認の履歴（macOS 版と同じ payload 形式・サマリ）。"""
+        delivered = HistoryRecord.make_delivery(PaneID(2), "broadcast", "delivered",
+                                                1, 0, 2.4, "表示・反応あり")
+        self.assertEqual(delivered.kind_name(), "到達")
+        self.assertIn("2号 到達確認: 到達", delivered.summary())
+        self.assertIn("表示・反応あり", delivered.summary())
+        self.assertIn("2.4 秒", delivered.summary())
+        self.assertIn("ブロードキャスト", delivered.summary())
+        undelivered = HistoryRecord.make_delivery(PaneID(3), "nudge", "undelivered",
+                                                  1, 2, 55.0, "承認待ち")
+        self.assertEqual(undelivered.summary(),
+                         "3号 到達確認: 未達（承認待ち、注入 1 回、55.0 秒、ナッジ）・再送クリック 2 回")
+        decoded = decode(encode_line(delivered))
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(decoded[0].kind, "delivery")
+        self.assertEqual(decoded[0].payload, delivered.payload)
 
     def test_markdown_export(self) -> None:
         records = [

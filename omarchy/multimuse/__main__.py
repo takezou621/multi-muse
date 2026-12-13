@@ -3,6 +3,7 @@
 使い方:
   python3 -m multimuse                       # アプリ本体を起動
   MULTIMUSE_DATA_DIR=... python3 -m multimuse --selftest-js
+  MULTIMUSE_DATA_DIR=... python3 -m multimuse --selftest-delivery
   MULTIMUSE_DATA_DIR=... python3 -m multimuse --selftest-isolation write|read
   MULTIMUSE_DATA_DIR=... python3 -m multimuse --smoke-seconds 5
   MULTIMUSE_DATA_DIR=... python3 -m multimuse --snapshot /tmp/x/shot.png
@@ -211,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="セッション分離と永続化の自己テスト（テスト用データ必須）")
     parser.add_argument("--selftest-js", action="store_true",
                         help="モック HTML で注入/プローブ/抽出を検証（テスト用データ必須）")
+    parser.add_argument("--selftest-delivery", action="store_true",
+                        help="モックで到達確認ループの時間計測を検証（テスト用データ必須）")
     parser.add_argument("--smoke-seconds", type=float, default=None,
                         help="GUI 起動スモーク（指定秒後に自ら終了）")
     parser.add_argument("--snapshot", metavar="PNG", default=None,
@@ -225,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"multimuse {__version__} ({Path(__file__).resolve().parent})")
         return 0
 
-    test_mode = bool(args.selftest_isolation or args.selftest_js
+    test_mode = bool(args.selftest_isolation or args.selftest_js or args.selftest_delivery
                      or args.smoke_seconds is not None or args.snapshot)
     from .paths import ensure_dirs, guard_output_path, guard_test_paths, resolve_paths
     paths = resolve_paths()
@@ -242,6 +245,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest_js:
         from .selftest.js_mock import run_js_selftest
         return run_js_selftest(loop, paths)
+    if args.selftest_delivery:
+        from .selftest.delivery_timing import run_delivery_selftest
+        return run_delivery_selftest(loop, paths)
     if args.smoke_seconds is not None:
         return run_smoke(loop, paths, args.smoke_seconds)
     if snapshot_png is not None:

@@ -21,7 +21,6 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 from ..core import link_policy
 from ..core.nudge import NudgeConfig, NudgeScheduler
 from ..core.presets import Preset
-from ..core.send_result import SendResult
 from ..panes import ALL_PANES, HOME_URL, PaneID
 from ..web import policy as web_policy
 from ..web.downloads import DownloadCoordinator, make_history_recorder
@@ -154,7 +153,8 @@ class AppWindow(Gtk.ApplicationWindow):
         ui = self.coordinator.ui
         ui.set_pane_status = self._set_pane_status
         ui.send_summary = self.broadcast.set_summary
-        ui.set_send_results = self._set_send_results
+        ui.set_delivery = self._set_delivery
+        ui.clear_broadcast_text = self._clear_broadcast_text
         ui.set_clipboard_fallback = lambda text: (
             self.broadcast.set_clipboard_fallback_visible(text is not None))
         ui.attention_changed = self._update_attention
@@ -180,7 +180,9 @@ class AppWindow(Gtk.ApplicationWindow):
             on_nudge_configure=self._on_nudge_configure,
             on_home=lambda pid: self.panes[pid.index].go_home(),
             on_reload=lambda pid: self.panes[pid.index].reload(),
-            on_status_clicked=self._on_status_clicked)
+            on_status_clicked=self._on_status_clicked,
+            on_delivery_resend=self._on_delivery_resend,
+            on_delivery_copy=self._on_delivery_copy)
         bar.get_style_context().add_class("labelbar")
         box.pack_start(bar, False, False, 0)
         box.pack_start(pane.view, True, True, 0)
@@ -314,8 +316,29 @@ class AppWindow(Gtk.ApplicationWindow):
         pane.status_message = message
         self._refresh_label(pid)
 
-    def _set_send_results(self, results: dict[PaneID, SendResult]) -> None:
-        self.broadcast.set_send_results(results)
+    def _set_delivery(self, pid: PaneID, snapshot) -> None:
+        """到達確認のスナップショットを UI に反映する（coordinator の ui フック）。
+        ラベルバーのチップ・ドット・再送メニューと結果バーの配線。"""
+        bar = self.label_bars.get(pid)
+        if bar is not None:
+            bar.set_delivery(snapshot)
+        self.broadcast.set_delivery_results(dict(self.coordinator.deliveries.deliveries))
+        self._refresh_label(pid)
+
+    def _clear_broadcast_text(self, expected: str) -> None:
+        """バッチ内の全ペインで最初の注入が終わったときの本文クリア（macOS 版と同じ
+        タイミング）。送信したテキストと一致する本文だけを消す。"""
+        if self.broadcast.get_text() == expected:
+            self.broadcast.clear_text()
+
+    def _on_delivery_resend(self, pid: PaneID) -> None:
+        self.coordinator.deliveries.resend(self.panes[pid.index])
+
+    def _on_delivery_copy(self, pid: PaneID) -> None:
+        text = self.coordinator.deliveries.undelivered_text(pid)
+        if text:
+            self._set_clipboard(text)
+            self._set_pane_status(pid, "未達のテキストをクリップボードにコピーしました")
 
     def _update_attention(self) -> None:
         count = sum(1 for p in self.panes if p.pending_attention)
@@ -380,8 +403,8 @@ class AppWindow(Gtk.ApplicationWindow):
                 await self.coordinator.send_broadcast(text, targets, track_as_task)
             finally:
                 self.broadcast.set_sending(False)
-                if not self.coordinator.has_clipboard_fallback:
-                    self.broadcast.clear_text()
+                # 本文のクリアは delivery の最初の注入が揃った時点（clear_broadcast_text）。
+                # 送信ボタン直後に消すと、下書き保護の待機や注入前失敗のときに本文が失われる。
 
         self.loop.create_task(run())
 

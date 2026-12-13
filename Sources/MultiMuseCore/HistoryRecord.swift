@@ -22,6 +22,10 @@ public struct HistoryRecord: Codable, Equatable, Sendable, Identifiable {
         case nudge(pane: PaneID, action: String)
         case relay(from: PaneID, to: PaneID, characters: Int, auto: Bool, note: String? = nil)
         case taskUpdate(taskID: UUID, pane: PaneID, status: PaneTaskStatus)
+        /// 到達確認の終端 1 件。outcome は "delivered" / "undelivered"、note は
+        /// delivered なら表示・反応の内訳、undelivered なら理由（shortJP）。
+        case delivery(pane: PaneID, origin: DeliveryOrigin, outcome: String,
+                      attempts: Int, resubmits: Int, elapsed: Double, note: String? = nil)
     }
 
     public var id: UUID
@@ -54,6 +58,16 @@ public struct HistoryRecord: Codable, Equatable, Sendable, Identifiable {
             return s
         case .taskUpdate(_, let pane, let status):
             return "\(pane.rawValue)号 タスク状態: \(status.rawValue)"
+        case .delivery(let pane, let origin, let outcome, let attempts, let resubmits, let elapsed, let note):
+            let prefix = "\(pane.rawValue)号 到達確認: "
+            if outcome == "delivered" {
+                var s = prefix + "到達（\(note ?? "")、\(String(format: "%.1f", elapsed)) 秒、\(origin.japanese)）"
+                if resubmits > 0 { s += "・再送クリック \(resubmits) 回" }
+                return s
+            }
+            var s = prefix + "未達（\(note ?? "理由不明")、注入 \(attempts) 回、\(String(format: "%.1f", elapsed)) 秒、\(origin.japanese)）"
+            if resubmits > 0 { s += "・再送クリック \(resubmits) 回" }
+            return s
         }
     }
 
@@ -65,6 +79,7 @@ public struct HistoryRecord: Codable, Equatable, Sendable, Identifiable {
         case .nudge: return "ナッジ"
         case .relay: return "転送"
         case .taskUpdate: return "タスク"
+        case .delivery: return "到達"
         }
     }
 }

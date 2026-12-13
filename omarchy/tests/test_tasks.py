@@ -191,6 +191,48 @@ class TaskTrackerTests(unittest.TestCase):
         self.assertFalse(fallback_answer_acceptable(sent + "\n" + sent, "古い回答", sent),
                          "送信文だけで構成")
 
+    def test_completion_sent_at_falls_back_to_record_sent_at(self) -> None:
+        """L-a 回帰: 完了判定の「送信以降」の基準。last_sent_at を優先し、None でも
+        delivery が走っていなければ record.sent_at で代替、delivery が走っていれば
+        判定から外す（None）。"""
+        sent = datetime.now()
+        entry_sent = sent + timedelta(seconds=5)
+        self.assertEqual(
+            task_core.completion_sent_at(entry_sent, sent, False), entry_sent,
+            "last_sent_at を優先する")
+        self.assertEqual(
+            task_core.completion_sent_at(None, sent, False), sent,
+            "delivery がなければ record.sent_at で代替する")
+        self.assertIsNone(
+            task_core.completion_sent_at(None, sent, True),
+            "delivery がまだ走っていれば判定から外す")
+
+    def test_delivery_task_record_id_limits_fallback_to_task_origin(self) -> None:
+        """L-b 回帰: delivery をタスクに結び付ける判定。batch の紐付けは origin に
+        よらず優先し、pending タスクの検索はタスク配信（task）に限る。
+        無関係な delivery（broadcast・nudge・relay）の終端が pending タスクの状態を
+        変えないようにする。手動再送（manualResend）も検索対象から外す
+        （N-2 回帰: 未達文の再送が batchID なしで pending タスクを failed にしない）。"""
+        record = TaskRecord(text="報告", sent_at=datetime.now(), timeout_seconds=600,
+                            entries=[TaskEntry(pane=PaneID(1)),
+                                     TaskEntry(pane=PaneID(2))])
+        records = [record]
+        # batch に紐付く場合は origin に限らず使う（一斉送信がタスク追跡で始まったもの）
+        self.assertEqual(task_core.delivery_task_record_id(records, PaneID(1),
+                                                           record.id, "broadcast"),
+                         record.id)
+        # batch なしのタスク配信は pending タスクを検索してよい
+        self.assertEqual(task_core.delivery_task_record_id(records, PaneID(1),
+                                                           None, "task"), record.id)
+        # 無関係な origin（手動再送を含む）は pending タスクを検索しない
+        for origin in ("broadcast", "nudge", "relay", "manualResend"):
+            self.assertIsNone(task_core.delivery_task_record_id(records, PaneID(1),
+                                                                None, origin),
+                              f"{origin} の delivery はタスクに紐付けない")
+        # タスク配信でも対象ペインの pending エントリがなければ None
+        self.assertIsNone(task_core.delivery_task_record_id(records, PaneID(3),
+                                                            None, "task"))
+
 
 class PresetCodecTests(unittest.TestCase):
     def test_defaults_encode_decode(self) -> None:

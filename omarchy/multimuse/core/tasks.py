@@ -35,6 +35,12 @@ class TaskEntry:
     finished_at: Optional[datetime] = None
     baseline: Optional[str] = None
     via_fallback: Optional[bool] = None
+    # 到達確認の結果（macOS 版の deliveryNote / lastSentAt と対応）
+    delivery_note: Optional[str] = None
+    # delivery が実際に送信した時刻。タスクの完了判定（polling_can_complete /
+    # fallback_timing_satisfied）の「送信以降」の基準にする。送信していない
+    # （delivery が待機中・進行中）は None で、そのエントリは完了判定から外す。
+    last_sent_at: Optional[datetime] = None
 
 
 @dataclass
@@ -183,6 +189,42 @@ def apply_timeouts(record: TaskRecord, now: datetime) -> list[PaneID]:
             entry.finished_at = now
             changed.append(entry.pane)
     return changed
+
+
+def delivery_task_record_id(records: "list[TaskRecord]", pane: PaneID,
+                            batch_task_record_id: Optional[UUID],
+                            origin: str) -> Optional[UUID]:
+    """到達確認 delivery をタスク記録に結び付ける（バッチ → タスク、なければ
+    pending の最新タスク）。タスク配信（task）以外の delivery
+    （broadcast・nudge・relay・manualResend）は pending タスクの検索に使わない:
+    batch に紐付かない無関係な delivery の終端が pending タスクの状態を変えない
+    ようにする。手動再送（manualResend）も検索対象から外す（N-2）: 未達文の再送は
+    タスクに紐付かず、batchID なしで検索するとそのペインの無関係な pending タスクを
+    failed にしてしまう。元のタスク配信が未達になった時点で entry は failed 記録済み
+    なので、再送の成否をタスクに反映する経路は不要。"""
+    if batch_task_record_id is not None:
+        return batch_task_record_id
+    if origin != "task":
+        return None
+    for record in records:
+        if any(e.pane == pane and e.status == PaneTaskStatus.PENDING
+               for e in record.entries):
+            return record.id
+    return None
+
+
+def completion_sent_at(entry_last_sent_at: Optional[datetime], record_sent_at: datetime,
+                       delivery_running: bool) -> Optional[datetime]:
+    """タスク完了判定の「送信以降」の基準時刻。delivery が実際に送信した時刻
+    （entry.last_sent_at）を優先する。None のとき、そのペインに delivery が存在
+    しない（旧データ・再起動後などで送信時刻が残っていない）エントリだけ
+    record.sent_at で代替する。delivery がまだ走っている（送信待ち）エントリは
+    判定から外すため None を返す。"""
+    if entry_last_sent_at is not None:
+        return entry_last_sent_at
+    if delivery_running:
+        return None
+    return record_sent_at
 
 
 class TaskStore:

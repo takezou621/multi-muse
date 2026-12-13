@@ -45,6 +45,9 @@ TARGETS = [
     ("fixtures/state_trap_variant.html", "MockChatHTML.swift", "MockChatHTML.stateTrapVariant", False, True),
     ("fixtures/state_approval_variant.html", "MockChatHTML.swift", "MockChatHTML.stateApprovalVariant", False, True),
     ("fixtures/state_generating_variant.html", "MockChatHTML.swift", "MockChatHTML.stateGeneratingVariant", False, True),
+    ("delivery_probe.js", "DeliveryProbe.swift", "DeliveryProbe.jsFunction", True, False),
+    ("resubmit.js", "ChatInjector.swift", "ChatInjector.resubmitFunction", True, False),
+    ("fixtures/delivery_variant.html", "MockChatHTML.swift", "MockChatHTML.deliveryVariant", False, True),
 ]
 
 ESCAPES = {"\\": "\\", "n": "\n", "t": "\t", "r": "\r", "0": "\0",

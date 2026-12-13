@@ -8,12 +8,14 @@ import MultiMuseCore
 /// - -MMQuitAfterSnapshot YES: 4 枚そろったら終了
 /// - -MMSelfTest write|read  : データストア分離と永続化の確認（cookie ベース）
 /// - -MMSelfTestJS builtin   : モック HTML に対する注入/プローブ/抽出の自己検証
+/// - -MMSelfTestDelivery builtin: モックで到達確認ループの時間計測を検証（設計 §7.2）
 @MainActor
 enum DebugHooks {
     static var snapshotDir: URL?
     static var quitAfterSnapshot = false
     static var selfTestMode: String?
     static var selfTestJSRequested = false
+    static var selfTestDeliveryRequested = false
     private static var savedPanes: Set<PaneID> = []
     static let logger = Logger(subsystem: "com.multimuse.app", category: "debug")
 
@@ -27,6 +29,7 @@ enum DebugHooks {
         quitAfterSnapshot = d.bool(forKey: "MMQuitAfterSnapshot")
         selfTestMode = d.string(forKey: "MMSelfTest")
         selfTestJSRequested = d.string(forKey: "MMSelfTestJS") != nil
+        selfTestDeliveryRequested = d.string(forKey: "MMSelfTestDelivery") != nil
     }
 
     static func start(appState: AppState) {
@@ -36,6 +39,10 @@ enum DebugHooks {
         }
         if selfTestJSRequested {
             Task { await runSelfTestJS(appState: appState) }
+            return
+        }
+        if selfTestDeliveryRequested {
+            Task { await runSelfTestDelivery(appState: appState) }
         }
     }
 
@@ -285,6 +292,164 @@ enum DebugHooks {
 
         let total = pass + fail
         print("SELFTEST-JS SUMMARY pass=\(pass) fail=\(fail) total=\(total)")
+        exit(fail == 0 ? 0 : 1)
+    }
+
+    // MARK: - Delivery loop timing self test（設計 §7.2）
+
+    private static let deliveryScenarios: [[String]] = [
+        ["normal", "drop-first", "ignore-first-click", "late-render"],
+        ["no-render", "late-composer", "silent", "no-submit"],
+        ["approval", "login"],
+    ]
+
+    /// モックで到達確認ループを実時間（本番と同じ DeliveryTiming）で走らせ、
+    /// t_appear / t_react / t_final と合否を出力する。4 ペイン × 3 バッチ。
+    static func runSelfTestDelivery(appState: AppState) async {
+        let coordination = appState.coordination
+        let timing = DeliveryTiming.standard
+        let text = "【multi-muse 到達確認セルフテスト】このメッセージには「OK」とだけ返答してください。"
+        var notifications: [(String, String)] = []
+        coordination.notifySink = { title, body in notifications.append((title, body)) }
+
+        var pass = 0
+        var fail = 0
+        var failedModes: [String] = []
+
+        func judge(_ mode: String, snapshot: Delivery.Snapshot?, sendCount: Int, notified: Bool) -> Bool {
+            guard let s = snapshot else { return false }
+            let tAppear = s.tAppear ?? TimeInterval(99)
+            let tReact = s.tReact ?? TimeInterval(99)
+            switch mode {
+            case "normal":
+                return s.phase == .delivered && s.attempts == 1 && sendCount == 1
+                    && tAppear <= 3 && tReact <= 5
+            case "drop-first":
+                return s.phase == .delivered && s.attempts == 2 && sendCount == 2 && tReact <= 20
+            case "ignore-first-click":
+                return s.phase == .delivered && s.attempts == 1 && s.resubmits == 1
+                    && sendCount == 1 && tReact <= 10
+            case "late-render":
+                return s.phase == .delivered && s.attempts == 1 && tAppear >= 6 && tAppear <= 8
+            case "no-render":
+                return s.phase == .delivered && s.attempts == 1 && !s.appearanceVerified
+            case "late-composer":
+                return s.phase == .delivered && tReact <= 16
+            case "silent":
+                return s.phase == .undelivered && s.issue == .noReaction && s.attempts == 1
+                    && s.elapsed <= 56 && notified
+            case "no-submit":
+                return s.phase == .undelivered
+                    && (s.issue == .sendNotConfirmed || s.issue == .sendButtonMissing)
+                    && sendCount == 0 && s.elapsed <= 56 && notified
+            case "approval":
+                return s.phase == .undelivered && s.issue == .approvalWaiting && s.attempts == 0
+                    && s.elapsed <= 56 && notified
+            case "login":
+                return s.phase == .undelivered && s.issue == .loggedOut && s.attempts == 0
+                    && s.elapsed <= 56 && notified
+            default:
+                return false
+            }
+        }
+
+        for batch in deliveryScenarios {
+            // モックを読み込み、各ペインが目的の状態になるまで待つ
+            for (index, mode) in batch.enumerated() {
+                let pane = appState.panes[index]
+                if mode == "login" {
+                    await pane.webView.loadHTMLString(MockChatHTML.loginVariant,
+                                                      baseURL: URL(string: "https://muse.ai/mock-delivery-login")!)
+                } else {
+                    await pane.webView.loadHTMLString(MockChatHTML.deliveryVariant,
+                                                      baseURL: URL(string: "https://muse.ai/mock-delivery?mode=\(mode)")!)
+                }
+            }
+            let readyDeadline = Date().addingTimeInterval(15)
+            var ready = false
+            while Date() < readyDeadline {
+                var allReady = true
+                for (index, mode) in batch.enumerated() {
+                    let pane = appState.panes[index]
+                    guard let json = await pane.evaluateToString(PaneStateProbe.jsSource),
+                          let signals = PaneStateProbe.decode(json),
+                          signals.url.contains("mock-delivery") else {
+                        allReady = false
+                        break
+                    }
+                    switch mode {
+                    case "approval":
+                        if !signals.approvalDialog { allReady = false }
+                    case "login":
+                        if !signals.loginForm { allReady = false }
+                    case "late-composer":
+                        break   // 初期は入力欄なし。ページが読めていれば良い
+                    default:
+                        if !signals.chatInputPresent { allReady = false }
+                    }
+                    if !allReady { break }
+                }
+                if allReady { ready = true; break }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            if !ready {
+                var urls: [String] = []
+                for pane in appState.panes {
+                    urls.append(await pane.evaluateToString("location.href") ?? "eval-failed")
+                }
+                print("SELFTEST-DELIVERY mock-not-ready urls=\(urls)")
+                for mode in batch {
+                    fail += 1
+                    failedModes.append(mode)
+                    print("SELFTEST-DELIVERY \(mode) outcome=<mock-not-ready> FAIL")
+                }
+                continue
+            }
+
+            // 本番と同じ入口（DeliveryCoordinator）で delivery を開始する
+            for (index, _) in batch.enumerated() {
+                let pane = appState.panes[index]
+                _ = coordination.deliveries.start(pane: pane, text: text,
+                                                  origin: .broadcast, requireEmptyInput: false)
+            }
+
+            // 終端待ち（deadline 55 秒 + ループ遅延の余裕）
+            let finishDeadline = Date().addingTimeInterval(timing.deadline + 8)
+            while Date() < finishDeadline {
+                let done = batch.enumerated().allSatisfy { entry in
+                    let snapshot = coordination.deliveries.deliveries[appState.panes[entry.offset].config.id]
+                    return snapshot?.phase.isRunning == false
+                }
+                if done { break }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+
+            // 集計
+            for (index, mode) in batch.enumerated() {
+                let pane = appState.panes[index]
+                let snapshot = coordination.deliveries.deliveries[pane.config.id]
+                let sendCountRaw = await pane.evaluateToString("String(window.__sendCount || 0)", timeout: 5)
+                let sendCount = Int(sendCountRaw ?? "0") ?? 0
+                let notified = notifications.contains { title, _ in
+                    title == "\(pane.config.label) 未達"
+                }
+                let outcome = snapshot?.phase == .delivered ? "delivered"
+                    : (snapshot?.phase == .undelivered ? "undelivered" : "timeout")
+                let ok = judge(mode, snapshot: snapshot, sendCount: sendCount, notified: notified)
+                if ok { pass += 1 } else { fail += 1; failedModes.append(mode) }
+                print("SELFTEST-DELIVERY \(mode) outcome=\(outcome) issue=\(snapshot?.issue?.rawValue ?? "-") "
+                    + "attempts=\(snapshot?.attempts ?? -1) resubmits=\(snapshot?.resubmits ?? -1) "
+                    + "sendCount=\(sendCount) "
+                    + "t_appear=\(snapshot?.tAppear.map { String(format: "%.1f", $0) } ?? "-") "
+                    + "t_react=\(snapshot?.tReact.map { String(format: "%.1f", $0) } ?? "-") "
+                    + "t_final=\(snapshot.map { String(format: "%.1f", $0.elapsed) } ?? "-") "
+                    + "notified=\(notified) \(ok ? "PASS" : "FAIL")")
+            }
+        }
+        print("SELFTEST-DELIVERY SUMMARY pass=\(pass) fail=\(fail) total=\(pass + fail)")
+        if !failedModes.isEmpty {
+            print("SELFTEST-DELIVERY FAILED: \(failedModes.joined(separator: ","))")
+        }
         exit(fail == 0 ? 0 : 1)
     }
 }

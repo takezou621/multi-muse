@@ -20,7 +20,18 @@ RELAY_BACKSTOP_WINDOW_SECONDS = 60.0
 # 再試行の対象になる relay 失敗種別（一時的）。それ以外は確定扱い。
 RETRIABLE_RELAY_REASONS = frozenset({
     "input-not-empty", "input-unknown", "host-unknown", "evaluate-failed", "cancelled",
+    # delivery ループの待機理由から見送りとして返される（core.delivery.deferral_reason）。
+    # pane-generating / pane-approval-waiting / probe-failed は上限カウントの対象
+    # （ユーザーの承認や生成完了まで解消しない恐れがあるため無限再試行しない）。
+    "pane-generating", "pane-queued", "pane-approval-waiting", "pane-logged-out",
+    "probe-failed",
 })
+# 上限カウントの対象外の見送り理由は delivery ループの実行待ち（pane-queued）だけ。
+# キュー待ちは relay の await に deadline を消費させず、キューが進めば必ず実行される。
+# 承認待ち・生成中は解消の時期が読めないためカウント対象にし、上限で断念する
+# （未達通知・手動再送に委ねる）。判定にはコードだけを渡すこと（日本語の表示文言を
+# 渡すと除外判定に一致しなくなる）。
+DEFERRAL_LIMIT_EXEMPT_REASONS = frozenset({"pane-queued"})
 
 
 @dataclass
@@ -58,12 +69,13 @@ class RelayGuard:
             if self.deferral_generation.get(source) != generating:
                 self.deferral_generation[source] = generating
                 self.deferral_count[source] = 0
-            self.deferral_count[source] = self.deferral_count.get(source, 0) + 1
-            if self.deferral_count.get(source, 0) > RELAY_MAX_DEFERRALS:
-                self.last_relay_at[source] = now
-                self.deferral_count.pop(source, None)
-                self.deferral_generation.pop(source, None)
-                return True
+            if reason not in DEFERRAL_LIMIT_EXEMPT_REASONS:
+                self.deferral_count[source] = self.deferral_count.get(source, 0) + 1
+                if self.deferral_count.get(source, 0) > RELAY_MAX_DEFERRALS:
+                    self.last_relay_at[source] = now
+                    self.deferral_count.pop(source, None)
+                    self.deferral_generation.pop(source, None)
+                    return True
         return False
 
     def backstop_due(self, source: PaneID, generating: datetime,

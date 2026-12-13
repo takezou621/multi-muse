@@ -1,0 +1,418 @@
+{
+  "note": "到達確認状態機械の共有シナリオ表（設計 §7.1）。Swift の DeliveryTrackerTests と Python の tests/test_delivery.py の両方が同じ表を実行し、両版の同等性を検証する。t は delivery 開始からの秒数。probe は delivery probe の結果（欠けたキーは既定値）。injectResult は expectAction=inject のときに recordInjection する送信結果。",
+  "scenarios": [
+    {
+      "name": "normal-delivered",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.0, "paneState": null, "probe": null, "expectAction": "wait"},
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 1.5, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "resubmits": 0, "appearanceVerified": true, "duplicateSuspected": false, "issue": null, "elapsed": 1.5, "tAppear": 1.0, "tReact": 1.5}
+    },
+    {
+      "name": "late-appearance-6s",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.0, "paneState": null, "probe": null, "expectAction": "wait"},
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 3.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingAppearance"},
+        {"t": 6.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 7.0, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "resubmits": 0, "appearanceVerified": true, "issue": null, "elapsed": 7.0, "tAppear": 6.5, "tReact": 7.0}
+    },
+    {
+      "name": "disappear-reinject-then-not-appeared",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.0, "paneState": null, "probe": null, "expectAction": "wait"},
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 8.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "waitingReady"},
+        {"t": 9.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": true,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 17.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "waitingReady"},
+        {"t": 18.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": true,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 26.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "notAppeared"},
+        {"t": 40.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait"},
+        {"t": 55.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "finishUndelivered", "expectIssue": "notAppeared"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 3, "resubmits": 0, "issue": "notAppeared", "elapsed": 55.0}
+    },
+    {
+      "name": "send-not-executed-resubmits",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": false, "reason": "send-not-executed"}},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": true, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "sendButtonMissing"},
+        {"t": 2.6, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": true, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "resubmit", "resubmitOk": true},
+        {"t": 3.0, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "resubmits": 1, "appearanceVerified": false, "issue": null, "tReact": 3.0}
+    },
+    {
+      "name": "send-not-confirmed-then-appears",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": false, "reason": "send-not-confirmed"}},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": true, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "sendNotConfirmed"},
+        {"t": 2.6, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 3.0, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "resubmits": 0, "appearanceVerified": true, "issue": null, "elapsed": 3.0}
+    },
+    {
+      "name": "appearance-no-reaction",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 16.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "noReaction"},
+        {"t": 55.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "finishUndelivered", "expectIssue": "noReaction"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 1, "resubmits": 0, "issue": "noReaction", "elapsed": 55.0, "tAppear": 1.0}
+    },
+    {
+      "name": "reaction-without-appearance",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 1.0, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "appearanceVerified": false, "issue": null, "elapsed": 1.0, "expectNoAppear": true, "tReact": 1.0}
+    },
+    {
+      "name": "wait-approval",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "approvalWaiting",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "approvalWaiting"},
+        {"t": 55.0, "paneState": "approvalWaiting",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "finishUndelivered", "expectIssue": "approvalWaiting"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 0, "issue": "approvalWaiting", "elapsed": 55.0}
+    },
+    {
+      "name": "wait-logged-out",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "loggedOut",
+         "probe": {"ok": true, "inputPresent": false, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "loggedOut"},
+        {"t": 55.0, "paneState": "loggedOut",
+         "probe": {"ok": true, "inputPresent": false, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "finishUndelivered", "expectIssue": "loggedOut"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 0, "issue": "loggedOut", "elapsed": 55.0}
+    },
+    {
+      "name": "generating-then-idle-injects",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "generating"},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 1.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 2.0, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "appearanceVerified": true, "issue": null, "elapsed": 2.0, "tAppear": 1.5, "tReact": 2.0}
+    },
+    {
+      "name": "wait-off-chat",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": false, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "offChat"},
+        {"t": 55.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": false, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "finishUndelivered", "expectIssue": "offChat"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 0, "issue": "offChat", "elapsed": 55.0}
+    },
+    {
+      "name": "wait-loading",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": null, "isLoading": true, "probe": null,
+         "expectAction": "wait", "expectIssue": "loading"},
+        {"t": 55.0, "paneState": null, "isLoading": true, "probe": null,
+         "expectAction": "finishUndelivered", "expectIssue": "loading"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 0, "issue": "loading", "elapsed": 55.0}
+    },
+    {
+      "name": "wait-draft",
+      "requireEmptyInput": true,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectIssue": "draftPresent"},
+        {"t": 55.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "finishUndelivered", "expectIssue": "draftPresent"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 0, "issue": "draftPresent", "elapsed": 55.0}
+    },
+    {
+      "name": "duplicate-suspected",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 2, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0, "tier": "user"},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 1.5, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 2, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "duplicateSuspected": true, "appearanceVerified": true, "issue": null, "elapsed": 1.5}
+    },
+    {
+      "name": "last-block-fallback",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": true, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 1.5, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": true, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 1, "appearanceVerified": true, "issue": null, "elapsed": 1.5, "tAppear": 1.0, "tReact": 1.5}
+    },
+    {
+      "name": "js-mismatch-immediate",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": false, "reason": "js-mismatch"}}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 1, "issue": "jsMismatch", "elapsed": 0.5}
+    },
+    {
+      "name": "resubmit-from-stale-input",
+      "note": "H1 回帰: baseline なし・入力欄に前回の送信文が残っている状態から開始（手動「再送」）。resubmit の前に baseline をこの観測から確定し、ok のときは awaitingAppearance に移る。出現したら再注入しない（attempts は 0 のまま）。",
+      "requireEmptyInput": true,
+      "baseline": null,
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": true, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "resubmit", "resubmitOk": true},
+        {"t": 3.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingReaction"},
+        {"t": 3.5, "paneState": "generating",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 1, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 1},
+         "expectAction": "finishDelivered"}
+      ],
+      "expect": {"phase": "delivered", "attempts": 0, "resubmits": 1, "appearanceVerified": true, "issue": null, "elapsed": 3.5, "tAppear": 3.0, "tReact": 3.5,
+                 "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false}}
+    },
+    {
+      "name": "detector-blind-no-reinject",
+      "note": "M7 回帰: 強い階層セレクタが会話のユーザー発言を 1 つも捉えられていない（userTotal == 0）のにアシスタント要素は見えている（検出器の強い階層が実機の DOM に合っていない）。needle が見つからなくても「まだ描画されていない」と区別できず再注入は二重送信につながるため、再注入せず notAppeared のまま反応を観測し、deadline で終わる。",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 1, "lastAssistantSig": "180:previous-reply", "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "userTotal": 0, "assistantCount": 1, "lastAssistantSig": "180:previous-reply"},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 9.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "userTotal": 0, "assistantCount": 1, "lastAssistantSig": "180:previous-reply"},
+         "expectAction": "wait", "expectIssue": "notAppeared"},
+        {"t": 12.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "userTotal": 0, "assistantCount": 1, "lastAssistantSig": "180:previous-reply"},
+         "expectAction": "wait", "expectIssue": "notAppeared"},
+        {"t": 55.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "userTotal": 0, "assistantCount": 1, "lastAssistantSig": "180:previous-reply"},
+         "expectAction": "finishUndelivered", "expectIssue": "notAppeared"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 1, "resubmits": 0, "issue": "notAppeared", "elapsed": 55.0}
+    },
+    {
+      "name": "existing-conversation-reinjects",
+      "note": "N2 回帰: 既存会話で強い階層がユーザー発言を捉えている（userTotal > 0）のに送信文だけが見つからないケースは検出器が機能しているので、出現タイムアウト後に再注入する。旧判定（needle 不検出 + baseline のユーザー発言ゼロ）では再注入が止まっていた。",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 2, "looseMatches": 2, "assistantCount": 1, "lastAssistantSig": "120:previous", "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 2, "looseMatches": 2, "lastBlockMatches": false, "userTotal": 2, "assistantCount": 1, "lastAssistantSig": "120:previous"},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 9.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 2, "looseMatches": 2, "lastBlockMatches": false, "userTotal": 2, "assistantCount": 1, "lastAssistantSig": "120:previous"},
+         "expectAction": "wait", "expectPhase": "waitingReady"},
+        {"t": 9.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 2, "looseMatches": 2, "lastBlockMatches": false, "userTotal": 2, "assistantCount": 1, "lastAssistantSig": "120:previous"},
+         "expectAction": "inject", "expectRequireEmpty": true,
+         "injectResult": {"ok": true, "sendMethod": "button"}}
+      ],
+      "expect": {"phase": "awaitingAppearance", "attempts": 2, "issue": null}
+    },
+    {
+      "name": "resubmit-failed-waits-interval",
+      "note": "N6 回帰: 再送クリックが失敗した直後も lastResubmitAt を基準に resubmitAfter を待つ（lastSentAt だけを見ると間隔を守らずクリックを連打する）。",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": false,
+         "injectResult": {"ok": true, "sendMethod": "button"}},
+        {"t": 2.6, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": true, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "resubmit", "resubmitOk": false},
+        {"t": 3.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": true, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait"},
+        {"t": 4.7, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": false, "inputHasNeedle": true, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "resubmit", "resubmitOk": false}
+      ],
+      "expect": {"phase": "awaitingAppearance", "attempts": 1, "resubmits": 2, "issue": null}
+    },
+    {
+      "name": "probe-js-mismatch-immediate",
+      "note": "M9 回帰: delivery probe が ok:false reason=js-mismatch（Omarchy の JS 不整合）を返したら注入せず即時に jsMismatch で終端する。",
+      "requireEmptyInput": false,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": false, "reason": "js-mismatch", "inputPresent": false, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "finishUndelivered", "expectIssue": "jsMismatch"}
+      ],
+      "expect": {"phase": "undelivered", "attempts": 0, "issue": "jsMismatch", "elapsed": 0.5}
+    },
+    {
+      "name": "evaluate-failed-waits-appear-timeout",
+      "note": "M-1 回帰: evaluate-failed は書き込み済みの可能性があるので即時の再注入をしない。send-not-confirmed と同じ扱い（awaitingAppearance + lastSentAt 記録）にし、appearTimeout 経過後に waitingReady へ戻って出現を再確認してから再注入する。",
+      "requireEmptyInput": true,
+      "baseline": {"userMatches": 0, "looseMatches": 0, "assistantCount": 0, "lastAssistantSig": null, "lastBlockMatches": false},
+      "steps": [
+        {"t": 0.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": true,
+         "injectResult": {"ok": false, "reason": "evaluate-failed"}},
+        {"t": 1.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingAppearance", "expectIssue": "probeFailed"},
+        {"t": 7.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "awaitingAppearance"},
+        {"t": 9.0, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "wait", "expectPhase": "waitingReady"},
+        {"t": 9.5, "paneState": "idle",
+         "probe": {"ok": true, "inputPresent": true, "inputEmpty": true, "inputHasNeedle": false, "userMatches": 0, "looseMatches": 0, "lastBlockMatches": false, "assistantCount": 0},
+         "expectAction": "inject", "expectRequireEmpty": true,
+         "injectResult": {"ok": true, "sendMethod": "button"}}
+      ],
+      "expect": {"phase": "awaitingAppearance", "attempts": 2, "issue": null}
+    }
+  ]
+}

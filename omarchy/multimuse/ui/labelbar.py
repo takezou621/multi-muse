@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -15,6 +16,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import GLib, Gtk, Gdk, Pango  # noqa: E402
 
+from ..core.delivery import DeliveryPhase
 from ..core.state import PaneState
 from ..panes import ALL_PANES, PaneID, config_for
 from ..web.pane import PaneController
@@ -37,7 +39,9 @@ class LabelBar(Gtk.Box):
                  on_nudge_configure: Callable[[PaneID], None],
                  on_home: Callable[[PaneID], None],
                  on_reload: Callable[[PaneID], None],
-                 on_status_clicked: Callable[[PaneID], None]):
+                 on_status_clicked: Callable[[PaneID], None],
+                 on_delivery_resend: Optional[Callable[[PaneID], None]] = None,
+                 on_delivery_copy: Optional[Callable[[PaneID], None]] = None):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.pane = pane
         self.on_status_clicked = on_status_clicked
@@ -59,6 +63,29 @@ class LabelBar(Gtk.Box):
 
         self._attention = Gtk.Label()
         self.pack_start(self._attention, False, False, 0)
+
+        # 到達確認のチップ（進行中は橙、成功は緑、未達は赤でメニューを出す）
+        self._delivery_snapshot = None
+        self._delivery_label = Gtk.Label()
+        self._delivery_label.set_no_show_all(True)
+        self.pack_start(self._delivery_label, False, False, 0)
+        self._delivery_chip = Gtk.Label()
+        self._delivery_menu = Gtk.Menu()
+        resend_item = Gtk.MenuItem(label="再送")
+        resend_item.connect(
+            "activate", lambda _i: on_delivery_resend and on_delivery_resend(pane.config.id))
+        copy_item = Gtk.MenuItem(label="クリップボードへコピー")
+        copy_item.connect(
+            "activate", lambda _i: on_delivery_copy and on_delivery_copy(pane.config.id))
+        self._delivery_menu.append(resend_item)
+        self._delivery_menu.append(copy_item)
+        self._delivery_menu.show_all()
+        self._delivery_button = Gtk.MenuButton()
+        self._delivery_button.add(self._delivery_chip)
+        self._delivery_button.set_popup(self._delivery_menu)
+        self._delivery_button.set_relief(Gtk.ReliefStyle.NONE)
+        self._delivery_button.set_no_show_all(True)
+        self.pack_start(self._delivery_button, False, False, 0)
 
         self._status_button = Gtk.Button()
         self._status_button.set_relief(Gtk.ReliefStyle.NONE)
@@ -129,6 +156,48 @@ class LabelBar(Gtk.Box):
 
     # ---- 更新 ----
 
+    def set_delivery(self, snapshot) -> None:
+        """到達確認のスナップショットを更新する（ui フックから呼ぶ）。"""
+        self._delivery_snapshot = snapshot
+
+    def _refresh_delivery(self) -> None:
+        snap = self._delivery_snapshot
+        if snap is None:
+            self._delivery_label.hide()
+            self._delivery_button.hide()
+            return
+        issue = snap.issue
+        if snap.phase == DeliveryPhase.UNDELIVERED:
+            self._delivery_label.hide()
+            self._delivery_chip.set_markup(
+                '<span color="#cc0000" size="9000">⚠ 未達: '
+                f'{issue.short_jp if issue else "理由不明"}</span>')
+            self._delivery_button.set_tooltip_text(
+                f"未達: {issue.japanese if issue else '理由不明'}"
+                f"（{int(snap.elapsed)}秒、注入{snap.attempts}回・押すと再送・コピー）")
+            self._delivery_button.show()
+            return
+        self._delivery_button.hide()
+        if snap.phase == DeliveryPhase.DELIVERED:
+            # 成功チップは 10 秒表示して消す
+            finished = snap.finished_at
+            if finished is not None and time.monotonic() - finished > 10:
+                self._delivery_label.hide()
+                return
+            text = ("✓ 届いた・反応あり" if snap.appearance_verified
+                    else "✓ 反応あり（表示未確認）")
+            color = "#4e9a06"
+            tip = f"到達確認: {int(snap.elapsed)}秒、注入{snap.attempts}回"
+        else:
+            reason = f"・{issue.short_jp}" if issue else ""
+            text = f"📨 確認中 {snap.attempts}/3{reason}"
+            color = "#f57900"
+            tip = (f"到達確認中: {issue.japanese if issue else '出現と反応を監視しています'}"
+                   f"（{int(snap.elapsed)}秒）")
+        self._delivery_label.set_markup(f'<span color="{color}" size="9000">{text}</span>')
+        self._delivery_label.set_tooltip_text(tip)
+        self._delivery_label.show()
+
     def refresh(self, *, js_mismatch: bool = False) -> None:
         pane = self.pane
         state = pane.state
@@ -138,6 +207,7 @@ class LabelBar(Gtk.Box):
                                      f'{state.japanese}</span>')
         self._attention.set_markup(
             '<span color="#cc0000" size="9000">!</span>' if pane.pending_attention else "")
+        self._refresh_delivery()
         now = datetime.now()
         delta = (now - pane.last_activity_at).total_seconds()
         if delta < 60:

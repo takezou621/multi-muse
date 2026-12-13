@@ -323,4 +323,149 @@ final class MockChatWebViewTests: XCTestCase {
                                                suggestedName: "report.txt", preCreate: true)
         XCTAssertTrue(result.failed, "先にファイルを作った宛先では WKDownload が失敗する（H1 の原因挙動）")
     }
+
+    // MARK: - Delivery probe / resubmit（到達確認、設計 §7.1）
+
+    /// モックを読み、delivery probe が ok かつ入力欄ありを返すまでポーリングして結果を返す
+    /// （macOS 版の probe に host ガードはなく、読み込み前でも ok を返すため）。
+    private func deliveryProbe(_ webView: WKWebView, needle: String,
+                               timeout: TimeInterval = 8) async throws -> DeliveryProbeResult? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let json = try await webView.evaluateJavaScript(DeliveryProbe.js(needle: needle)) as? String,
+               let result = DeliveryProbeResult.decode(json), result.ok, result.inputPresent {
+                return result
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return nil
+    }
+
+    /// input にテキストを入れるだけの補助（送信はしない）。
+    private func setInputValue(_ webView: WKWebView, _ value: String) async throws {
+        let literal = ChatInjector.jsonLiteral(value)
+        _ = try await webView.evaluateJavaScript(
+            "document.getElementById('input').value = \(literal); 'ok'")
+    }
+
+    private func loadDeliveryVariant(_ webView: WKWebView, mode: String) {
+        webView.loadHTMLString(MockChatHTML.deliveryVariant,
+                               baseURL: URL(string: "https://muse.ai/mock-delivery?mode=\(mode)")!)
+    }
+
+    /// 送信前は userMatches=0、送信後は 1 になること。userTotal（強い階層が捉えた
+    /// ユーザー発言の総数、needle と無関係）もそれに沿って 0 → 1 になること。
+    /// detectorBlind の絞り込み（N2）の前提になる値。
+    func testDeliveryProbeCountsUserMessageBeforeAndAfterSend() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let text = "到達確認テストの送信文です"
+        loadDeliveryVariant(webView, mode: "normal")
+        let before = try await deliveryProbe(webView, needle: text)
+        XCTAssertEqual(before?.userMatches, 0, "送信前はユーザー発言がない")
+        XCTAssertEqual(before?.userTotal, 0, "送信前は強い階層のユーザー発言が 0")
+        XCTAssertEqual(before?.assistantCount, 0)
+
+        _ = try await webView.evaluateJavaScript(ChatInjector.js(text: text))
+        let after = try await deliveryProbe(webView, needle: text)
+        XCTAssertEqual(after?.userMatches, 1, "送信後は #chat にユーザー発言が出る")
+        XCTAssertEqual(after?.userTotal, 1, "強い階層のユーザー発言の総数も 1 になる")
+        XCTAssertEqual(after?.tier, "user")
+    }
+
+    /// アシスタント返答（MOCK_REPLY エコーを含む）は userMatches / looseMatches に数えないこと。
+    /// アシスタント要素そのもの（子要素を持たない textContent のエコー）も弱い階層から除外する。
+    func testDeliveryProbeDoesNotCountAssistantEcho() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let text = "到達確認テストの送信文です"
+        loadDeliveryVariant(webView, mode: "normal")
+        let before = try await deliveryProbe(webView, needle: text)
+        XCTAssertEqual(before?.userMatches, 0)
+        _ = try await webView.evaluateJavaScript(ChatInjector.js(text: text))
+        // 返答（送信文を含む MOCK_REPLY）が出そろうまで待つ（停止 2 秒 + 返答描画）
+        try await Task.sleep(nanoseconds: 3_400_000_000)
+        let after = try await deliveryProbe(webView, needle: text)
+        XCTAssertEqual(after?.userMatches, 1, "アシスタント要素の中の送信文は数えない")
+        XCTAssertEqual(after?.looseMatches, 0, "アシスタント要素そのものも弱い階層で数えない")
+        XCTAssertEqual(after?.userTotal, 1, "userTotal にアシスタント返答は数えない")
+        XCTAssertEqual(after?.assistantCount, 1, "アシスタント返答は assistantCount で見える")
+        XCTAssertNotEqual(after?.lastAssistantSig, "", "最後のアシスタント要素の指紋が取れる")
+    }
+
+    /// blockquote で描画された転送文（> が消える）に弱い階層で一致すること。
+    func testDeliveryProbeMatchesBlockquoteRenderedRelay() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let needle = "転送テスト用の長めの本文です。引用された回答の一行目。"
+        let html = """
+        <!doctype html><html lang="ja"><body>
+        <div id="chat"><blockquote><p>【転送】1号 の回答（12:00 時点）:<br>\(needle)<br>（以上、1号 から転送）</p></blockquote></div>
+        <div id="composer"><textarea id="input"></textarea><button aria-label="送信">送信</button></div>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-blockquote")!)
+        let result = try await deliveryProbe(webView, needle: needle)
+        XCTAssertEqual(result?.userMatches, 0, "強い階層には一致しない")
+        XCTAssertGreaterThanOrEqual(result?.looseMatches ?? 0, 1, "弱い階層（p 要素）に一致する")
+        XCTAssertEqual(result?.tier, "loose")
+    }
+
+    /// 短い needle は要素全体の指紋と完全一致したときだけ数えること。
+    func testDeliveryProbeShortNeedleRequiresExactMatch() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let html = """
+        <!doctype html><html lang="ja"><body>
+        <div id="chat">
+          <div class="user-message">続けてください</div>
+          <div class="user-message">続けて</div>
+        </div>
+        <div id="composer"><textarea id="input"></textarea><button aria-label="送信">送信</button></div>
+        </body></html>
+        """
+        webView.loadHTMLString(html, baseURL: URL(string: "https://muse.ai/mock-short")!)
+        let result = try await deliveryProbe(webView, needle: "続けて")
+        XCTAssertEqual(result?.userMatches, 1, "部分一致の「続けてください」は数えない")
+        XCTAssertEqual(result?.looseMatches, 0, "短い needle は弱い階層を数えない")
+    }
+
+    /// 入力欄に注入済みの送信文が残っているとき inputHasNeedle が true になること。
+    func testDeliveryProbeDetectsNeedleInInput() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let text = "入力欄に残るテスト文です"
+        loadDeliveryVariant(webView, mode: "normal")
+        _ = try await deliveryProbe(webView, needle: text)
+        try await setInputValue(webView, text)
+        let result = try await deliveryProbe(webView, needle: text)
+        XCTAssertEqual(result?.inputPresent, true)
+        XCTAssertEqual(result?.inputEmpty, false)
+        XCTAssertEqual(result?.inputHasNeedle, true, "注入済み・未送信のテキストを見分けられる")
+    }
+
+    /// resubmit は書き込まずにクリックだけで送信し、一致しない入力欄では何もしないこと。
+    func testResubmitClicksOnlyAndIgnoresMismatch() async throws {
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        let text = "再送クリックのテスト文です"
+        loadDeliveryVariant(webView, mode: "normal")
+        _ = try await deliveryProbe(webView, needle: text)
+        try await setInputValue(webView, text)
+        let js = ChatInjector.resubmitJS(needle: text)
+        let json = try await webView.evaluateJavaScript(js) as? String
+        let outcome = json.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(outcome?.ok, true, "一致する入力欄に対してクリックで送信する")
+        XCTAssertEqual(outcome?.sendMethod, "button")
+        // モックの受理確認（0.7 秒待って入力欄がクリアされる）
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let count = try await webView.evaluateJavaScript("window.__sendCount || 0") as? Int
+        XCTAssertEqual(count, 1, "送信が受理されている")
+        let cleared = try await webView.evaluateJavaScript(ChatInjector.confirmClearedJS) as? String
+        let clear = cleared.flatMap { try? JSONDecoder().decode(ChatInjector.ClearCheck.self, from: Data($0.utf8)) }
+        XCTAssertTrue(clear.map { !$0.present || $0.empty } ?? false, "送信後に入力欄が空になっている")
+
+        // 一致しない入力欄では何もしない
+        try await setInputValue(webView, "別の文章に書き換えた")
+        let json2 = try await webView.evaluateJavaScript(js) as? String
+        let outcome2 = json2.flatMap { try? JSONDecoder().decode(ChatInjector.ResubmitOutcome.self, from: Data($0.utf8)) }
+        XCTAssertEqual(outcome2?.ok, false)
+        XCTAssertEqual(outcome2?.reason, "input-mismatch")
+        let count2 = try await webView.evaluateJavaScript("window.__sendCount || 0") as? Int
+        XCTAssertEqual(count2, 1, "書き換えられた入力欄では再送しない")
+    }
 }

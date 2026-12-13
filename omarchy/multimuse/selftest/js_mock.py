@@ -16,6 +16,7 @@ load_html(html, "https://muse.ai/mock-...") で読み、アプリが使うのと
 from __future__ import annotations
 
 import asyncio
+import json as _json
 import traceback
 from pathlib import Path
 
@@ -26,7 +27,9 @@ MOCK_TEXT = "セルフテスト送信メッセージ"
 
 # phase() が最後まで走ったときのチェック数。途中で例外・タイムアウトが起きると
 # 件数が足りなくなるので、fail=0 でも PASS にしない。
-EXPECTED_CHECKS = 20
+# 設計 §6.9 の 28 に、delivery probe の host ガード負例 1 件と userTotal
+# （強い階層のユーザー発言総数、blind 判定の基準）の検証 1 件を足して 30。
+EXPECTED_CHECKS = 30
 
 
 class _Checks:
@@ -225,6 +228,116 @@ def run_js_selftest(loop, paths) -> int:
         state = await broken_pane.probe_state()
         checks.check("js-mismatch-probe-unknown", state == PaneState.UNKNOWN,
                      f"got {state}")
+
+        # ---- 到達確認（delivery probe / resubmit、設計 §7.1 L2）----
+        pane.load_html(_load("delivery_variant.html"), "https://muse.ai/mock-delivery?mode=normal")
+        ok = await _wait_signals(pane, lambda s: s.chat_input_present
+                                 and "mock-delivery" in s.url)
+        checks.check("delivery-mock-loaded", ok, "delivery モックが読めません")
+        probe = await pane.probe_delivery(MOCK_TEXT)
+        checks.check("delivery-probe-before",
+                     probe is not None and probe.ok and probe.user_matches == 0
+                     and probe.assistant_count == 0, f"got {probe}")
+        inject_result = await pane.inject_text(MOCK_TEXT)
+        found = False
+        probe = None
+        for _ in range(24):
+            probe = await pane.probe_delivery(MOCK_TEXT)
+            if probe is not None and probe.ok and probe.user_matches == 1:
+                found = True
+                break
+            await asyncio.sleep(0.25)
+        checks.check("delivery-probe-user-appears",
+                     inject_result.ok and found, f"got {probe}")
+        # 返答（送信文を含む MOCK_REPLY）が揃った後もアシスタントは
+        # user_matches / loose_matches に数えない（アシスタント要素そのものも
+        # 弱い階層から除外する）
+        probe = None
+        for _ in range(24):
+            probe = await pane.probe_delivery(MOCK_TEXT)
+            if probe is not None and probe.ok and probe.assistant_count == 1:
+                break
+            await asyncio.sleep(0.25)
+        checks.check("delivery-probe-echo-not-counted",
+                     probe is not None and probe.ok and probe.user_matches == 1
+                     and probe.loose_matches == 0
+                     and probe.assistant_count == 1, f"got {probe}")
+        # userTotal（強い階層セレクタが捉えたユーザー発言の総数、needle と無関係）。
+        # 検出器の blind 判定の基準になる値（detectorBlind の絞り込み、N2）
+        checks.check("delivery-probe-user-total",
+                     probe is not None and probe.ok and probe.user_total == 1,
+                     f"got userTotal={probe.user_total if probe else None}")
+        # 入力欄に注入済みのテキストが残っているとき input_has_needle
+        await pane.evaluate_to_string(
+            "document.getElementById('input').value="
+            + _json.dumps(MOCK_TEXT, ensure_ascii=False) + "; 'ok'")
+        probe = await pane.probe_delivery(MOCK_TEXT)
+        checks.check("delivery-probe-input-needle",
+                     probe is not None and probe.ok and probe.input_present
+                     and not probe.input_empty and probe.input_has_needle, f"got {probe}")
+        # blockquote で描画された転送文に弱い階層で一致する
+        bq_html = ('<!doctype html><html lang="ja"><body>'
+                   '<div id="chat"><blockquote><p>【転送】1号 の回答:'
+                   + MOCK_TEXT + '（以上、1号 から転送）</p></blockquote></div>'
+                   '<div id="composer"><textarea id="input"></textarea>'
+                   '<button aria-label="送信">送信</button></div></body></html>')
+        pane.load_html(bq_html, "https://muse.ai/mock-bq")
+        ok = await _wait_signals(pane, lambda s: s.chat_input_present and "mock-bq" in s.url)
+        probe = None
+        for _ in range(16):
+            probe = await pane.probe_delivery(MOCK_TEXT)
+            if probe is not None and probe.ok and probe.loose_matches >= 1:
+                break
+            await asyncio.sleep(0.25)
+        checks.check("delivery-probe-blockquote",
+                     ok and probe is not None and probe.ok and probe.user_matches == 0
+                     and probe.loose_matches >= 1 and probe.tier == "loose", f"got {probe}")
+        # 短い needle は要素全体の指紋と完全一致したときだけ数える
+        short_html = ('<!doctype html><html lang="ja"><body>'
+                      '<div id="chat">'
+                      '<div class="user-message">続けてください</div>'
+                      '<div class="user-message">続けて</div>'
+                      '</div>'
+                      '<div id="composer"><textarea id="input"></textarea>'
+                      '<button aria-label="送信">送信</button></div></body></html>')
+        pane.load_html(short_html, "https://muse.ai/mock-short")
+        ok = await _wait_signals(pane, lambda s: s.chat_input_present and "mock-short" in s.url)
+        probe = None
+        for _ in range(16):
+            probe = await pane.probe_delivery("続けて")
+            if probe is not None and probe.ok:
+                break
+            await asyncio.sleep(0.25)
+        checks.check("delivery-probe-short-needle",
+                     ok and probe is not None and probe.ok and probe.user_matches == 1
+                     and probe.loose_matches == 0, f"got {probe}")
+        # resubmit: 一致する入力欄ならクリックだけで送信し、不一致なら何もしない
+        pane.load_html(_load("delivery_variant.html"), "https://muse.ai/mock-resubmit")
+        ok = await _wait_signals(pane, lambda s: s.chat_input_present
+                                 and "mock-resubmit" in s.url)
+        await pane.evaluate_to_string(
+            "document.getElementById('input').value="
+            + _json.dumps(MOCK_TEXT, ensure_ascii=False) + "; 'ok'")
+        outcome = await pane.resubmit(MOCK_TEXT)
+        await asyncio.sleep(0.7)
+        count = await pane.evaluate_to_string("String(window.__sendCount || 0)")
+        await pane.evaluate_to_string("document.getElementById('input').value='別の文章'; 'ok'")
+        outcome2 = await pane.resubmit(MOCK_TEXT)
+        count2 = await pane.evaluate_to_string("String(window.__sendCount || 0)")
+        checks.check("resubmit-click-and-mismatch",
+                     ok and outcome.ok and outcome.send_method == "button"
+                     and count == "1"
+                     and (not outcome2.ok) and outcome2.reason == "input-mismatch"
+                     and count2 == "1",
+                     f"got {outcome}/{count} {outcome2}/{count2}")
+
+        # probe（delivery）は host ガードで not-muse-host を返す
+        pane.load_html(_load("delivery_variant.html"), "https://example.com/mock-external")
+        await asyncio.sleep(0.8)
+        probe = await pane.probe_delivery(MOCK_TEXT)
+        checks.check("delivery-probe-not-muse-host",
+                     probe is not None and (not probe.ok)
+                     and probe.reason == "not-muse-host", f"got {probe}")
 
     async def phase(app) -> None:
         try:

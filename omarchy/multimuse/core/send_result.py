@@ -17,6 +17,13 @@ FAILURE_REASON_JP: dict[str, str] = {
     "input-unknown": "入力欄の状態を確認できませんでした",
     "pane-unavailable": "ペインが利用できません",
     "js-mismatch": "JS 不整合のため送信しません（tools/extract_js.py で再生成してください）",
+    "input-mismatch": "入力欄の内容が一致しないため再送しません",
+    "no-send-target": "送信操作の対象が見つかりません",
+    "pane-generating": "生成中のため送信を保留中",
+    "pane-approval-waiting": "承認待ちのため送信を保留中",
+    "pane-queued": "他の送信の完了を待っています",
+    "pane-logged-out": "未ログインのため送信できません",
+    "probe-failed": "ページ状態を確認できません",
 }
 
 
@@ -106,3 +113,24 @@ class ClearCheck:
     def blocked(self) -> bool:
         """下書きあり = present かつ empty でない。"""
         return self.present and not self.empty
+
+
+@dataclass
+class ResubmitOutcome:
+    """resubmit JS の戻り値。input-mismatch は「書き換えられたか送信済み」なので
+    呼び出し側は何もしない。"""
+
+    ok: bool
+    send_method: str | None = None
+    reason: str | None = None
+
+    @classmethod
+    def parse(cls, json_text: str | None) -> "ResubmitOutcome":
+        try:
+            raw = json.loads(json_text) if isinstance(json_text, str) else None
+        except (ValueError, TypeError):
+            raw = None
+        if not isinstance(raw, dict) or "ok" not in raw:
+            return cls(ok=False, reason="evaluate-failed")
+        return cls(ok=bool(raw["ok"]), send_method=raw.get("sendMethod"),
+                   reason=raw.get("reason"))

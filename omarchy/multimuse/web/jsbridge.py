@@ -84,6 +84,12 @@ class JSBundle:
         """muse.ai 以外で即 {ok:false,reason:'not-muse-host'} を返す IIFE で包む。"""
         return GUARD_PREFIX + self.get(rel) + GUARD_SUFFIX
 
+    def build_call(self, rel: str, arg: str) -> str:
+        """引数 1 個の関数式（生成物）を host ガード付きで呼び出す式に組み立てる。
+        引数は JSON 1 回分だけ埋め込む（設計 §6.2）。"""
+        return (GUARD_PREFIX + "(" + self.get(rel) + ")("
+                + json.dumps(arg, ensure_ascii=False) + ")" + GUARD_SUFFIX)
+
     def build_inject(self, text: str) -> str:
         """inject.js のプレースホルダを JSON リテラル 1 回だけ置換する。"""
         source = self.get("inject.js")

@@ -74,6 +74,12 @@ if command -v timeout >/dev/null 2>&1; then LAUNCH=(timeout 120 "${LAUNCH[@]}");
 WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" "${LAUNCH[@]}"
 check $? "selftest-js"
 
+step "4b. 到達確認の時間計測セルフテスト（モック + 本番と同じ DeliveryTiming、設計 §7.2）"
+LAUNCH=(python3 -m multimuse --selftest-delivery)
+if command -v timeout >/dev/null 2>&1; then LAUNCH=(timeout 300 "${LAUNCH[@]}"); fi
+WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" "${LAUNCH[@]}"
+check $? "selftest-delivery"
+
 step "5. セッション分離 write → read（L3: 別プロセスで永続化を実証）"
 WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" timeout 120 python3 -m multimuse --selftest-isolation write
 check $? "isolation write"
