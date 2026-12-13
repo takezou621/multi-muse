@@ -47,6 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         DebugHooks.configure()
         DebugHooks.start(appState: AppState.shared)
+        // 異常レポート: 未捕捉例外ハンドラ（既存は温存して連鎖）と通知の配線
+        CrashReporter.installUncaughtExceptionHandler()
+        CrashReporter.shared.notifyHandler = { title, body in
+            AppState.shared.coordination.notify(title: title, body: body)
+        }
         AppState.shared.coordination.requestNotificationAuthorization()
     }
 

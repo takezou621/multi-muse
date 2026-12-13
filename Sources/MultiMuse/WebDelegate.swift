@@ -164,10 +164,11 @@ final class WebDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // 即 reload せずポリシー経由（バックオフ・窓内上限・stop 通知）
         if let popup = pane.popups.first(where: { $0.webView === webView }) {
-            popup.webView.reload()
+            pane.handleWebProcessTerminated(popup: popup)
         } else {
-            pane.reload()
+            pane.handleWebProcessTerminated(popup: nil)
         }
     }
 

@@ -28,8 +28,9 @@ MOCK_TEXT = "セルフテスト送信メッセージ"
 # phase() が最後まで走ったときのチェック数。途中で例外・タイムアウトが起きると
 # 件数が足りなくなるので、fail=0 でも PASS にしない。
 # 設計 §6.9 の 28 に、delivery probe の host ガード負例 1 件と userTotal
-# （強い階層のユーザー発言総数、blind 判定の基準）の検証 1 件を足して 30。
-EXPECTED_CHECKS = 30
+# （強い階層のユーザー発言総数、blind 判定の基準）の検証 1 件、合成 GTK 入力
+# イベント（クリックでフォーカス、キーで文字入力）の検証 1 件を足して 31。
+EXPECTED_CHECKS = 31
 
 
 class _Checks:
@@ -71,6 +72,60 @@ async def _wait_signals(pane, predicate, timeout: float = 8.0) -> bool:
             return True
         await asyncio.sleep(0.25)
     return False
+
+
+def _gtk_time_ms() -> int:
+    import gi
+    gi.require_version("GLib", "2.0")
+    from gi.repository import GLib
+    return int(GLib.get_monotonic_time() / 1000)
+
+
+def _synthesize_click(gdk_window, x: float, y: float) -> None:
+    """入力欄の位置に button-press / button-release を送る（フォーカスを取らせる）。"""
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gtk
+    for event_type in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+        try:
+            event = Gdk.EventButton(event_type)
+        except TypeError:
+            event = Gdk.EventButton()
+            event.type = event_type
+        event.window = gdk_window
+        event.send_event = True
+        event.time = _gtk_time_ms()
+        event.x = float(x)
+        event.y = float(y)
+        event.button = 1
+        Gtk.main_do_event(event)
+
+
+def _synthesize_key(gdk_window, char: str) -> None:
+    """key-press / key-release を送る（ページ側で文字入力になるか）。"""
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gtk
+    keyval = Gdk.keyval_from_name(char) or Gdk.unicode_to_keyval(ord(char))
+    for event_type in (Gdk.EventType.KEY_PRESS, Gdk.EventType.KEY_RELEASE):
+        try:
+            event = Gdk.EventKey(event_type)
+        except TypeError:
+            event = Gdk.EventKey()
+            event.type = event_type
+        event.window = gdk_window
+        event.send_event = True
+        event.time = _gtk_time_ms()
+        event.keyval = keyval
+        event.state = 0
+        try:
+            event.string = char      # 実装によっては読み取り専用（その場合は keyval から合成）
+            event.length = len(char.encode("utf-8"))
+        except TypeError:
+            pass
+        Gtk.main_do_event(event)
 
 
 def run_js_selftest(loop, paths) -> int:
@@ -338,6 +393,38 @@ def run_js_selftest(loop, paths) -> int:
         checks.check("delivery-probe-not-muse-host",
                      probe is not None and (not probe.ok)
                      and probe.reason == "not-muse-host", f"got {probe}")
+
+        # 合成 GTK 入力イベント（OffscreenWindow 実測用）:
+        # button-press/release で入力欄にフォーカスし、key-press/release 'a' で
+        # 文字が入ること（WebView が GTK の入力イベントをページへ届けているか）。
+        pane.load_html(_load("standard.html"), "https://muse.ai/mock-synthetic")
+        ok = await _wait_signals(pane, lambda s: s.chat_input_present
+                                 and "mock-synthetic" in s.url)
+        rect_json = await pane.evaluate_to_string(
+            "JSON.stringify((function(){var r="
+            "document.getElementById('input').getBoundingClientRect();"
+            "return {x:r.x + r.width / 2, y:r.y + r.height / 2};})())")
+        win = pane.view.get_window()
+        synthetic_ok = False
+        synthetic_detail = f"rect={rect_json!r} window={'yes' if win else 'no'}"
+        if ok and win is not None and rect_json:
+            try:
+                coords = _json.loads(rect_json)
+                _synthesize_click(win, coords.get("x", 0.0), coords.get("y", 0.0))
+                await asyncio.sleep(0.4)
+                _synthesize_key(win, "a")
+                await asyncio.sleep(0.4)
+                state_json = await pane.evaluate_to_string(
+                    "JSON.stringify({active: document.activeElement ?"
+                    " document.activeElement.id : '',"
+                    " value: document.getElementById('input').value})")
+                state = _json.loads(state_json or "{}")
+                synthetic_ok = (state.get("active") == "input"
+                                and "a" in (state.get("value") or ""))
+                synthetic_detail += f" state={state}"
+            except Exception as e:
+                synthetic_detail += f" exception={e!r}"
+        checks.check("synthetic-input-events", ok and synthetic_ok, synthetic_detail)
 
     async def phase(app) -> None:
         try:

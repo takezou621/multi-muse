@@ -360,3 +360,112 @@ def show_nudge_dialog(parent: Gtk.Window, pane: PaneController, preset_labels: l
     box.pack_start(buttons, False, False, 0)
     dialog.show_all()
     return dialog
+
+
+# ---- 異常レポート ----
+
+def show_crash_reports_dialog(parent: Gtk.Window, reports_dir, notifier,
+                              set_clipboard=None) -> Gtk.Dialog:
+    """異常レポート（crash-reports/ の .md）の一覧とコピー。
+
+    set_clipboard（AppWindow._set_clipboard 等）を渡すと GTK のクリップボードに
+    加えて wl-copy のフォールバックも使う（Wayland でダイアログやアプリ終了後も
+    貼り付けられるように）。
+    """
+    dialog = _make_dialog("異常レポート", parent, 760, 420)
+    box = dialog.get_content_area()
+    header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    header.pack_start(Gtk.Label(label=f"保存先: {reports_dir}"), False, False, 0)
+    header.pack_start(Gtk.Label(), True, True, 0)
+    copy_btn = Gtk.Button(label="最新のレポートをコピー")
+    header.pack_start(copy_btn, False, False, 0)
+    box.pack_start(header, False, False, 6)
+
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+    scroll.add(list_box)
+    box.pack_start(scroll, True, True, 0)
+
+    def entries() -> list:
+        try:
+            return sorted(reports_dir.glob("*.md"), reverse=True)
+        except Exception:
+            return []
+
+    def render() -> None:
+        for child in list_box.get_children():
+            list_box.remove(child)
+        files = entries()
+        # レポートが無いときはコピー・表示の各ボタンを無効化する
+        copy_btn.set_sensitive(bool(files))
+        for path in files[:50]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name = Gtk.Label(label=path.name)
+            name.set_halign(Gtk.Align.START)
+            name.set_hexpand(True)
+            name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            row.pack_start(name, True, True, 0)
+            view_btn = Gtk.Button(label="内容")
+            view_btn.connect("clicked", lambda _b, p=path: _show_report_text(dialog, p))
+            row.pack_start(view_btn, False, False, 0)
+            list_box.pack_start(row, False, False, 1)
+        if not files:
+            list_box.pack_start(Gtk.Label(label="異常レポートはありません。"),
+                                False, False, 12)
+        list_box.show_all()
+
+    copy_btn.connect("clicked",
+                     lambda *_: _copy_latest(dialog, entries(), notifier,
+                                             set_clipboard))
+    render()
+    dialog.connect("response", lambda *_: dialog.destroy())
+    dialog.show_all()
+    return dialog
+
+
+def _copy_latest(dialog: Gtk.Window, files: list, notifier,
+                 set_clipboard=None) -> None:
+    """最新のレポート本文をクリップボードへコピーする（通知で完了を知らせる）。
+
+    set_clipboard があればそれ経由（GTK + wl-copy フォールバック）、
+    なければ Gtk.Clipboard のみでコピーする。
+    """
+    if not files:
+        return
+    try:
+        text = files[0].read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"crash-report: 読み込み失敗: {e}")
+        return
+    if set_clipboard is not None:
+        set_clipboard(text)
+    else:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, Gtk as _Gtk
+        clipboard = _Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(text, -1)
+        clipboard.store()
+    notifier.send("multi-muse 異常レポート", "最新の異常レポートをコピーしました")
+
+
+def _show_report_text(parent: Gtk.Window, path) -> None:
+    """レポート本文を 1 件ダイアログで見る。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        text = f"読み込み失敗: {e}"
+    dialog = Gtk.Dialog(title=path.name, transient_for=parent, modal=False)
+    dialog.set_default_size(720, 480)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    label = Gtk.Label(label=text)
+    label.set_halign(Gtk.Align.START)
+    label.set_valign(Gtk.Align.START)
+    label.set_selectable(True)
+    scroll.add(label)
+    dialog.get_content_area().pack_start(scroll, True, True, 0)
+    dialog.connect("response", lambda *_: dialog.destroy())
+    dialog.show_all()

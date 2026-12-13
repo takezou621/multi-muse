@@ -18,7 +18,9 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gio", "2.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from ..core import link_policy
+from .. import __version__
+from .. import crash_reports
+from ..core import crash_policy, link_policy, media_guard
 from ..core.nudge import NudgeConfig, NudgeScheduler
 from ..core.presets import Preset
 from ..panes import ALL_PANES, HOME_URL, PaneID
@@ -26,13 +28,13 @@ from ..web import policy as web_policy
 from ..web.downloads import DownloadCoordinator, make_history_recorder
 from ..web.jsbridge import JSBundle
 from ..web.pane import PaneController
-from ..web.popups import PopupManager, xdg_open
+from ..web.popups import PopupManager, termination_reason_name, xdg_open
 from ..coordinator import Coordinator
 from ..notify import Notifier
 from ..stores import AppStores
 from .broadcast_bar import BroadcastBar
-from .dialogs import (show_history_dialog, show_nudge_dialog,
-                      show_preset_editor, show_results_dialog)
+from .dialogs import (show_crash_reports_dialog, show_history_dialog,
+                      show_nudge_dialog, show_preset_editor, show_results_dialog)
 from .labelbar import LabelBar
 
 CSS = b"""
@@ -68,6 +70,26 @@ class AppWindow(Gtk.ApplicationWindow):
         self._syncing_dividers = False
         self._did_restore = False
 
+        # ---- クラッシュ再読込ポリシー / 異常レポート ----
+        # Web プロセス異常終了では即 reload しない（クラッシュループ防止）。
+        # ペインごとにポリシーを持ち、バックオフつきで遅延再読込する。
+        self._crash_policies: dict[PaneID, crash_policy.CrashPolicy] = {
+            pane.config.id: crash_policy.CrashPolicy() for pane in panes}
+        self._pending_reload: dict[PaneID, int] = {}
+        self._crash_stopped: set[PaneID] = set()
+        self._media_warned = False
+        self.reporter = crash_reports.default_manager(
+            paths.crash_reports_dir, __version__)
+        self.reporter.set_notify(lambda title, body: GLib.idle_add(
+            lambda: (notifier.send(title, body), False)[1]))
+        try:
+            from gi.repository import WebKit2
+            self.reporter.set_engine_version(
+                f"WebKitGTK {WebKit2.get_major_version()}."
+                f"{WebKit2.get_minor_version()}.{WebKit2.get_micro_version()}")
+        except Exception:
+            pass
+
         self.set_title("multi-muse")
         self.set_default_size(1440, 960)
 
@@ -90,7 +112,16 @@ class AppWindow(Gtk.ApplicationWindow):
                 pane, xdg_open,
                 open_external_links_in_browser=bool(
                     stores.settings.get("open_external_links_in_browser")),
-                parent_window=self)
+                parent_window=self,
+                on_crash_status=lambda message, _pid=pane.config.id:
+                    self._set_pane_status(_pid, message),
+                # OAuth 完了後の親ペイン reload は手動再読込扱いにする
+                # （クラッシュポリシー・停止状態・待機中タイマーをリセットする）
+                on_manual_reload=lambda _pid=pane.config.id: self.manual_reload(_pid),
+                reporter=self.reporter,
+                # ポップアップの STOP 時もペイン本体と同じデスクトップ通知を出す
+                on_crash_notify=lambda message:
+                    self.notifier.send("multi-muse 異常レポート", message))
             manager.attach(pane.view)
             self.popup_managers[pane.config.id] = manager
             pane.view.connect("decide-policy", web_policy.on_decide_policy)
@@ -100,7 +131,8 @@ class AppWindow(Gtk.ApplicationWindow):
                     v, req, is_pane_body=True))
             web_policy.connect_common(
                 pane.view,
-                on_web_process_terminated=lambda v, reason, _p=pane: _p.reload(),
+                on_web_process_terminated=lambda v, reason, _p=pane:
+                    self._on_web_process_terminated(_p, reason),
                 on_title_changed=lambda t, _p=pane: setattr(_p, "title", t),
                 on_loading_changed=lambda loading, _p=pane: setattr(_p, "is_loading", loading))
             pane.view.connect("button-press-event",
@@ -165,8 +197,111 @@ class AppWindow(Gtk.ApplicationWindow):
         self._register_actions()
         self.connect("map-event", lambda *_: self._restore_ratios_once())
         self.focus_pane(PaneID(1))
+        self._warn_media_disabled_once()
         self.coordinator.start()
         self._ui_timer = GLib.timeout_add(1000, self._on_ui_tick)
+
+    # ---- メディアガード（起動時に一度だけ） ----
+
+    def _warn_media_disabled_once(self) -> None:
+        """メディアが無効なペインのステータスを出し、通知は全体で 1 回だけ送る。"""
+        for session in self.sessions:
+            if session.media_enabled:
+                continue
+            pid = PaneID(session.pane_value)
+            self._set_pane_status(pid, session.media_disabled_reason
+                                  or "マルチメディアを無効にしました")
+        if self._media_warned:
+            return
+        self._media_warned = True
+        reasons = [s.media_disabled_reason for s in self.sessions
+                   if not s.media_enabled and s.media_disabled_reason]
+        if reasons:
+            self.notifier.send("マルチメディアを無効にしました", reasons[0])
+
+    # ---- クラッシュ再読込（バックオフ・上限つき） ----
+
+    def _on_web_process_terminated(self, pane: PaneController, reason) -> None:
+        """web-process-terminated。即 reload せずポリシーに従う。
+
+        停止済みペインでは先頭で抜ける（60 秒経過後の終了イベントで
+        自動再読込が再開しないようにする・停止中の追加報告もしない）。
+        """
+        pid = pane.config.id
+        if pid in self._crash_stopped:
+            return   # 停止済みペインでは二重に報告しない
+        policy = self._crash_policies[pid]
+        decision = policy.record(GLib.get_monotonic_time() / 1e6)
+        session = self.sessions[pid.index]
+        try:
+            self.reporter.report_web_process_terminated(
+                pane=pid.value, reason=termination_reason_name(reason),
+                url=self._safe_uri(pane.view),
+                restarts=decision.total,
+                media_disabled_reason=session.media_disabled_reason)
+        except Exception:
+            pass   # レポートの失敗で復旧処理を止めない
+        if decision.action is crash_policy.CrashAction.STOP:
+            self._crash_stopped.add(pid)
+            self._cancel_pending_reload(pid)
+            message = (f"Web プロセスの異常終了が繰り返されるため自動再読込を停止しました"
+                       f"（60 秒窓内 {decision.window_count} 回 / "
+                       f"累計 {decision.total} 回）。ラベルバーの再読込で復旧できます。"
+                       f"{media_guard.INSTALL_HINT}")
+            self._set_pane_status(pid, message)
+            self.notifier.send("multi-muse 異常レポート", message)
+            try:
+                self.reporter.report_crash_loop_stopped(
+                    pane=pid.value, url=self._safe_uri(pane.view),
+                    restarts=decision.total,
+                    media_disabled_reason=session.media_disabled_reason)
+            except Exception:
+                pass
+            return
+        # 待機中表示 → 遅延再読込
+        self._set_pane_status(
+            pid, f"Web プロセスが異常終了（累計 {decision.total} 回）。"
+                 f"{decision.delay:.0f} 秒後に自動で再読み込みします")
+        self._cancel_pending_reload(pid)
+        self._pending_reload[pid] = GLib.timeout_add(
+            int(decision.delay * 1000), self._auto_reload_after_crash, pid)
+
+    def _auto_reload_after_crash(self, pid: PaneID) -> bool:
+        """待機中タイマーの発火。自動再読込は手動と区別し、ポリシーはリセットしない。"""
+        self._pending_reload.pop(pid, None)
+        self.panes[pid.index].reload()
+        self._set_pane_status(pid, "Web プロセス終了後に自動で再読み込みしました")
+        return GLib.SOURCE_REMOVE
+
+    def manual_reload(self, pid: PaneID) -> None:
+        """手動再読込。クラッシュポリシーをリセットし、待機中の自動再読込を取り消す。"""
+        self.manual_navigation(pid)
+        self.panes[pid.index].reload()
+
+    def manual_navigation(self, pid: PaneID) -> None:
+        """goHome / URL 読込などの手動操作。待機中の自動再読込を取り消し、
+        手動再読込と同じくクラッシュポリシーと停止状態をリセットする
+        （ホームへ戻った数秒後に自動再読込が割り込まないようにする）。"""
+        self._cancel_pending_reload(pid)
+        self._crash_policies[pid].reset()
+        self._crash_stopped.discard(pid)
+
+    def go_home(self, pid: PaneID) -> None:
+        """ホームへ戻る（手動操作扱いでクラッシュ状態をリセットする）。"""
+        self.manual_navigation(pid)
+        self.panes[pid.index].go_home()
+
+    def _cancel_pending_reload(self, pid: PaneID) -> None:
+        source = self._pending_reload.pop(pid, None)
+        if source is not None:
+            GLib.source_remove(source)
+
+    @staticmethod
+    def _safe_uri(view) -> str:
+        try:
+            return view.get_uri() or ""
+        except Exception:
+            return ""
 
     # ---- ペイン構成 ----
 
@@ -178,8 +313,8 @@ class AppWindow(Gtk.ApplicationWindow):
             on_relay=self._on_relay,
             on_auto_relay_toggled=self._on_auto_relay_toggled,
             on_nudge_configure=self._on_nudge_configure,
-            on_home=lambda pid: self.panes[pid.index].go_home(),
-            on_reload=lambda pid: self.panes[pid.index].reload(),
+            on_home=self.go_home,
+            on_reload=self.manual_reload,
             on_status_clicked=self._on_status_clicked,
             on_delivery_resend=self._on_delivery_resend,
             on_delivery_copy=self._on_delivery_copy)
@@ -208,8 +343,7 @@ class AppWindow(Gtk.ApplicationWindow):
             action(f"focus{pid.value}", lambda p=pid: self.focus_pane(p),
                    f"<control>{pid.value}")
         # ページ側の編集キー（Ctrl+H/O/B 等）を奪わないよう Shift 付きにする
-        action("home", lambda: self.panes[self.focused.index].go_home(),
-               "<control><shift>H")
+        action("home", lambda: self.go_home(self.focused), "<control><shift>H")
         action("open-clipboard-url", self._load_clipboard_url, "<control><shift>O")
         action("focus-entry", lambda: self.broadcast.focus_entry(), "<control><shift>B")
         # Ctrl+Enter はアクセラレータにしない（ページの Ctrl+Enter を奪うため）。
@@ -217,13 +351,15 @@ class AppWindow(Gtk.ApplicationWindow):
         action("quit", lambda: self.get_application().quit(), "<control>Q")
 
     def smart_reload(self) -> None:
-        """ポップアップがアクティブならそれを、そうでなければフォーカス中ペインを。"""
+        """ポップアップがアクティブならそれを、そうでなければフォーカス中ペインを。
+        どちらも手動再読込として扱う（クラッシュポリシーのリセットと
+        待機中タイマーの取消を伴う）。"""
         for manager in self.popup_managers.values():
             for popup in manager.popups:
                 if popup.window is not None and popup.window.is_active():
-                    popup.view.reload()
+                    manager.manual_reload_popup(popup)
                     return
-        self.panes[self.focused.index].reload()
+        self.manual_reload(self.focused)
 
     def focus_pane(self, pid: PaneID) -> None:
         self.focused = pid
@@ -388,6 +524,8 @@ class AppWindow(Gtk.ApplicationWindow):
         if scheme not in ("http", "https"):
             self._set_pane_status(self.focused, "クリップボードに URL がありません")
             return
+        # 手動操作扱い: 待機中の自動再読込を取り消してポリシーをリセットする
+        self.manual_navigation(self.focused)
         self.panes[self.focused.index].load_url(text)
 
     # ---- 送信 / プリセット / 転送 / ナッジ ----
@@ -450,6 +588,10 @@ class AppWindow(Gtk.ApplicationWindow):
     def _open_history(self) -> Gtk.Dialog:
         return show_history_dialog(self, self.stores)
 
+    def _open_crash_reports(self) -> Gtk.Dialog:
+        return show_crash_reports_dialog(self, self.reporter.reports_dir,
+                                         self.notifier, self._set_clipboard)
+
     def _open_presets(self) -> Gtk.Dialog:
         dialog = show_preset_editor(self, self.stores.presets)
         dialog.connect("destroy", lambda *_: self.broadcast.set_presets(
@@ -478,6 +620,11 @@ class AppWindow(Gtk.ApplicationWindow):
         menu.append(self._ua_item)
 
         menu.append(Gtk.SeparatorMenuItem())
+        reports_item = Gtk.MenuItem(label="異常レポート一覧…")
+        reports_item.connect("activate",
+                             lambda *_: self._toggle_dialog("crashreports",
+                                                            self._open_crash_reports))
+        menu.append(reports_item)
         clear_item = Gtk.MenuItem(label="フォーカス中のペインのデータを消去…")
         clear_item.connect("activate", lambda *_: self._confirm_clear_data())
         menu.append(clear_item)
@@ -507,7 +654,7 @@ class AppWindow(Gtk.ApplicationWindow):
             session = self.sessions[pid.index]
 
             def done() -> None:
-                self.panes[pid.index].go_home()
+                self.go_home(pid)
                 self._set_pane_status(pid, "サイトデータを消去しました")
 
             from ..web.session import clear_session_data

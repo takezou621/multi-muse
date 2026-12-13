@@ -10,6 +10,8 @@ cd "$OMARCHY_DIR"
 
 # WebKitGTK の DMABUF/GL 描画問題の既定回避（bin/multimuse と同じ既定。S8/R6）
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+# 検証中の実 Issue 誤送信を防ぐ（送信経路の検証は MULTIMUSE_GH_BIN でモックに差し替える）
+export MULTIMUSE_CRASH_REPORT=off
 
 FAIL=0
 step() { printf '\n==== %s ====\n' "$1"; }

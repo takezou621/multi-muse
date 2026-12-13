@@ -12,6 +12,13 @@ final class PopupWindowController: NSWindowController, NSWindowDelegate {
     unowned let pane: PaneController
     private var observations: [NSKeyValueObservation] = []
 
+    // クラッシュ再読込ポリシー（親ペインと同じもの。手動 reload でリセット）
+    var crashPolicy = CrashReloadPolicy()
+    var crashLoopStopped = false
+    var pendingCrashReload: DispatchWorkItem?
+    /// 現行の遅延再読込を識別するトークン（WorkItem 自己参照の循環を避ける）
+    var pendingCrashReloadToken: UUID?
+
     init(pane: PaneController, configuration: WKWebViewConfiguration, windowFeatures: WKWindowFeatures) {
         self.pane = pane
         var width = 520.0
@@ -53,7 +60,14 @@ final class PopupWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("unsupported") }
 
     func windowWillClose(_ notification: Notification) {
+        cancelPendingCrashReload()
         webView.stopLoading()
         pane.popups.removeAll { $0 === self }
+    }
+
+    func cancelPendingCrashReload() {
+        pendingCrashReload?.cancel()
+        pendingCrashReload = nil
+        pendingCrashReloadToken = nil
     }
 }

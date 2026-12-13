@@ -35,6 +35,29 @@ mv "$DEST_BIN/multimuse.tmp" "$DEST_BIN/multimuse"
 install -m644 "$OMARCHY_DIR/packaging/multimuse.desktop" "$DEST_DESKTOP/multimuse.desktop"
 echo "installed: $DEST_BIN/multimuse"
 echo "desktop entry: $DEST_DESKTOP/multimuse.desktop"
+
+# GStreamer の必須シンク要素の確認（無いと WebKitGTK が異常終了する）。
+# 警告だけ出してインストール自体は成功させる。gst-inspect-1.0 が無い環境でも落ちない。
+if command -v gst-inspect-1.0 >/dev/null 2>&1; then
+  missing=""
+  for elem in autoaudiosink autovideosink; do
+    if ! gst-inspect-1.0 "$elem" >/dev/null 2>&1; then
+      missing="$missing $elem"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    echo "!! 注意: GStreamer 要素が見つかりません:$missing"
+    echo "   このままでは WebKitGTK の Web プロセスが異常終了する可能性があります。"
+    echo "   multi-muse はメディアを無効化して起動します（通知と履歴は通常どおり使えます）。"
+    echo "   対処: sudo pacman -S --needed gst-plugins-good gst-plugins-base gst-plugins-bad"
+  else
+    echo "ok: autoaudiosink / autovideosink が利用できます"
+  fi
+else
+  echo "注意: gst-inspect-1.0 が見つからないため GStreamer 要素の確認をスキップしました"
+  echo "      対処: sudo pacman -S --needed gst-plugins-good gst-plugins-base gst-plugins-bad"
+fi
+
 echo
 echo "アンインストール:"
 echo "  rm -rf '$DEST_SHARE' '$DEST_BIN/multimuse' '$DEST_DESKTOP/multimuse.desktop'"

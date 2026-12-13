@@ -20,7 +20,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import GLib, Gtk, WebKit2  # noqa: E402
 
-from ..core import link_policy
+from ..core import crash_policy, link_policy, media_guard
 from . import policy as web_policy
 
 DEFAULT_POPUP_WIDTH = 500
@@ -53,10 +53,13 @@ def xdg_open(uri: str) -> None:
 
 
 class PopupController:
-    """1 つのポップアップウィンドウ（ペインごとに 0..N 個）。"""
+    """1 つのポップアップウィンドウ（ペインごとに 0..N 個）。
 
+    クラッシュ再読込のポリシー・停止状態・待機中タイマーはポップアップ
+    それぞれが持つ（複数ポップアップが 1 つの状態を共有して干渉しないように）。
+    """
     def __init__(self, pane, view: WebKit2.WebView, external_opener: Callable[[str], None],
-                 parent_window=None):
+                 parent_window=None, manager: Optional["PopupManager"] = None):
         self.pane = pane
         self.view = view
         self.external_opener = external_opener
@@ -69,6 +72,11 @@ class PopupController:
         self.window.add(view)
         self.window.connect("destroy", self._on_destroy)
         self._oauth_close_scheduled = False
+        self._manager = manager
+        # クラッシュ再読込ポリシー（ペイン本体と同じもの。手動 reload でリセット）
+        self.crash_policy = crash_policy.CrashPolicy()
+        self.crash_loop_stopped = False
+        self.pending_reload_source: Optional[int] = None
 
     def show(self) -> None:
         self.window.show_all()
@@ -78,10 +86,21 @@ class PopupController:
             self.window.destroy()
 
     def _on_destroy(self, *_args) -> None:
+        # ウィンドウの × 閉じ（destroy）でも WebKit の close シグナルは発火しない。
+        # ここで必ず待機中タイマーを止め、マネージャの一覧から取り除く。
+        self.cancel_pending_reload()
+        if self._manager is not None:
+            self._manager.forget(self)
         try:
             self.view.stop_loading()
         except Exception:
             pass
+
+    def cancel_pending_reload(self) -> None:
+        """待機中の遅延再読込タイマーを取り消す。"""
+        if self.pending_reload_source is not None:
+            GLib.source_remove(self.pending_reload_source)
+            self.pending_reload_source = None
 
     def handle_load_event(self, view, event) -> None:
         """OAuth 自動クローズの判定（load-changed）。"""
@@ -100,7 +119,15 @@ class PopupController:
                 self._oauth_close_scheduled = True
 
                 def finish() -> bool:
-                    self.pane.reload()
+                    manager = self._manager
+                    if manager is not None:
+                        # 親ペインの reload は手動扱い（ポリシー・停止状態・
+                        # 待機中タイマーをリセットする）。macOS 版と同じ挙動。
+                        manager.manual_reload_pane()
+                    else:
+                        # マネージャ無しで単独利用される場合のフォールバック
+                        # （OAuth 完了後に親ペインが再読込されないのを防ぐ）
+                        self.pane.reload()
                     self.close()
                     return False
 
@@ -112,13 +139,24 @@ class PopupManager:
 
     def __init__(self, pane, external_opener: Callable[[str], None],
                  open_external_links_in_browser: bool = True,
-                 parent_window=None):
+                 parent_window=None,
+                 on_crash_status: Optional[Callable[[str], None]] = None,
+                 on_manual_reload: Optional[Callable[[], None]] = None,
+                 reporter=None,
+                 on_crash_notify: Optional[Callable[[str], None]] = None):
         self.pane = pane
         self.external_opener = external_opener
         self.open_external_links_in_browser = open_external_links_in_browser
         self.parent_window = parent_window
         self.popups: list[PopupController] = []
         self._create_connected = False
+        # OAuth 完了後の親ペイン reload（手動再読込扱い: ポリシー等をリセットする）
+        self._on_manual_reload = on_manual_reload
+        self._on_crash_status = on_crash_status
+        self._reporter = reporter
+        # クラッシュループ停止時のデスクトップ通知（macOS 版と同じ挙動）。
+        # 未指定なら通知だけしない（ステータス更新・レポート送信は行う）。
+        self._on_crash_notify = on_crash_notify
 
     def set_external_links_in_browser(self, value: bool) -> None:
         self.open_external_links_in_browser = value
@@ -149,8 +187,19 @@ class PopupManager:
             open_uri_externally(uri, xdg_open)
             return None
         popup_view = WebKit2.WebView(related_view=view)
+        # related_view が親の Settings を継承するかは実装詳細のため、メディア系の
+        # 3 プロパティ（enable-media / enable-media-stream / enable-webrtc）は
+        # 作成時に明示コピーする（enable-media 無効時は WebRTC 経路も無効化する）。
+        try:
+            parent_settings = view.get_settings()
+            popup_settings = popup_view.get_settings()
+            for prop in ("enable-media", "enable-media-stream", "enable-webrtc"):
+                popup_settings.set_property(prop,
+                                            parent_settings.get_property(prop))
+        except Exception:
+            pass   # 取れない場合は related_view の継承に任せる
         controller = PopupController(self.pane, popup_view, self.external_opener,
-                                     parent_window=self.parent_window)
+                                     parent_window=self.parent_window, manager=self)
         self.popups.append(controller)
         self.attach(popup_view, is_pane_body=False)
         # ポップアップの権限要求は既定ハンドラに任せず明示的に拒否する（ペイン本体のみ許可）
@@ -158,14 +207,106 @@ class PopupManager:
             "permission-request",
             lambda v, req: web_policy.on_permission_request(v, req, is_pane_body=False))
         popup_view.connect("ready-to-show", lambda v: controller.show())
+        popup_view.connect("web-process-terminated",
+                           lambda v, reason: self.on_web_process_terminated(
+                               controller, reason))
         return popup_view
 
     def _on_close(self, view) -> None:
         for popup in self.popups:
             if popup.view is view:
+                self.forget(popup)
                 popup.close()
-                self.popups.remove(popup)
                 break
+
+    def forget(self, popup: PopupController) -> None:
+        """一覧から取り除く（destroy / close どちらの経路でも呼ばれる）。"""
+        if popup in self.popups:
+            self.popups.remove(popup)
+
+    def manual_reload_pane(self) -> None:
+        """親ペインの手動再読込（OAuth 完了後など）。ポリシー等をリセットする。"""
+        if self._on_manual_reload is not None:
+            self._on_manual_reload()
+        else:
+            # コールバック無しで単独利用される場合のフォールバック
+            self.pane.reload()
+
+    # ---- Web プロセス異常終了（ペイン本体と同じポリシー） ----
+
+    def on_web_process_terminated(self, popup: PopupController, reason) -> None:
+        """即 reload せず、バックオフつきで遅延再読込する。
+
+        停止済みポップアップでは先頭で抜ける（60 秒経過後の終了イベントで
+        自動再読込が再開しないようにする・停止中の追加報告もしない）。
+        """
+        if popup.crash_loop_stopped:
+            return   # 停止済みのポップアップでは二重に報告しない
+        now = GLib.get_monotonic_time() / 1e6   # マイクロ秒 → 秒（monotonic）
+        decision = popup.crash_policy.record(now)
+        self._report_terminated(reason, popup, restarts=decision.total)
+        if decision.action is crash_policy.CrashAction.STOP:
+            popup.cancel_pending_reload()
+            popup.crash_loop_stopped = True
+            message = ("ポップアップの Web プロセス異常終了が繰り返されるため"
+                       "自動再読込を停止しました"
+                       f"（60 秒窓内 {decision.window_count} 回 / "
+                       f"累計 {decision.total} 回）。{media_guard.INSTALL_HINT}")
+            if self._reporter is not None:
+                try:
+                    self._reporter.report_crash_loop_stopped(
+                        pane=self.pane.config.id.value,
+                        url=_safe_uri(popup.view), restarts=decision.total,
+                        media_disabled_reason=self._media_disabled_reason())
+                except Exception:
+                    pass
+            if self._on_crash_status is not None:
+                self._on_crash_status(message)
+            # STOP 時はデスクトップ通知も出す（macOS 版のペイン・ポップアップと
+            # 同じ挙動。ステータス表示だけだとユーザーに届かないため）
+            if self._on_crash_notify is not None:
+                self._on_crash_notify(message)
+            return
+        popup.cancel_pending_reload()
+        popup.pending_reload_source = GLib.timeout_add(
+            int(decision.delay * 1000), self._reload_popup, popup)
+
+    def _reload_popup(self, popup: PopupController) -> bool:
+        popup.pending_reload_source = None
+        try:
+            popup.view.reload()
+        except Exception:
+            pass
+        if self._on_crash_status is not None:
+            self._on_crash_status("Web プロセス終了後に自動で再読み込みしました")
+        return GLib.SOURCE_REMOVE
+
+    def manual_reload_popup(self, popup: PopupController) -> None:
+        """手動再読込（Ctrl+R 等）。ポリシーをリセットし、待機中の自動再読込を止める。"""
+        popup.cancel_pending_reload()
+        popup.crash_policy.reset()
+        popup.crash_loop_stopped = False
+        popup.view.reload()
+
+    def _media_disabled_reason(self) -> Optional[str]:
+        try:
+            return self.pane.session.media_disabled_reason
+        except Exception:
+            return None
+
+    def _report_terminated(self, reason, popup: PopupController,
+                           restarts: Optional[int] = None) -> None:
+        if self._reporter is None:
+            return
+        try:
+            self._reporter.report_web_process_terminated(
+                pane=self.pane.config.id.value,
+                reason=termination_reason_name(reason),
+                url=_safe_uri(popup.view),
+                restarts=restarts,
+                media_disabled_reason=self._media_disabled_reason())
+        except Exception:
+            pass   # レポートの失敗で復旧処理を止めない
 
     def _on_load_changed(self, view, event) -> None:
         for popup in self.popups:
@@ -175,6 +316,7 @@ class PopupManager:
 
     def close_all(self) -> None:
         for popup in list(self.popups):
+            popup.cancel_pending_reload()
             popup.close()
         self.popups.clear()
 
@@ -182,9 +324,31 @@ class PopupManager:
         return any(p.window is window for p in self.popups)
 
     def reload_active(self, window) -> bool:
-        """Ctrl+R がポップアップを対象にするか（keyWindow 相当は UI から渡す）。"""
+        """Ctrl+R がポップアップを対象にするか（keyWindow 相当は UI から渡す）。
+
+        手動再読込として扱う（クラッシュポリシーをリセットする）。"""
         for popup in self.popups:
             if popup.window is window and popup.window.get_window() is not None:
-                popup.view.reload()
+                self.manual_reload_popup(popup)
                 return True
         return False
+
+
+def _safe_uri(view: WebKit2.WebView) -> str:
+    """レポート用の URI。取れない場合は空文字（ホスト名だけが残る）。"""
+    try:
+        return view.get_uri() or ""
+    except Exception:
+        return ""
+
+
+def termination_reason_name(reason) -> str:
+    """WebKit2.WebViewTerminationReason をレポート用の小文字コードへ。
+
+    例: WEBKIT_WEB_VIEW_TERMINATION_REASON_CRASHED → "crashed"
+    """
+    try:
+        raw = getattr(reason, "value_name", "") or str(reason)
+        return raw.rsplit("_", 1)[-1].lower()
+    except Exception:
+        return "terminated"

@@ -1,10 +1,12 @@
 # multi-muse — Omarchy（Arch + Hyprland / Wayland）版
 
 macOS 版 multi-muse の Linux 移植版。同一リポジトリの `omarchy/` 配下に置かれ、
-macOS 側（`Sources/` `Tests/` `scripts/`）は変更しない。**JS とモック HTML の正本は
-macOS 側の Swift** であり、Linux 側は `tools/extract_js.py` が生成したものを使う。
+クラッシュレポート・再読込ポリシーなどの挙動は macOS 側と揃えて保守する。
+**JS とモック HTML の正本は macOS 側の Swift** であり、Linux 側は
+`tools/extract_js.py` が生成したものを使う。
 
-- 4 ペインに muse.ai を開き、**外部サービスに頼らない**ローカル完結の連携機能
+- 4 ペインに muse.ai を開き、**外部サービスに頼らない**（異常レポートの自動送信
+  [gh CLI → GitHub Issues] を除く）ローカル完結の連携機能
  （一斉送信・定型文・自動催促・回答転送・タスク収集・ローカル履歴・クォーラム比較）を提供。
 - ペインごとに独立したブラウザセッション（Cookie・LocalStorage）を持つ。
 
@@ -42,7 +44,9 @@ GTK4 + WebKit 6.0 は webkitgtk-6.0 が未導入のため不採用（導入は�
 ```bash
 # 依存（Omarchy 実機では既に導入済みだったもののみ記載）
 sudo pacman -S --needed python python-gobject gtk3 webkit2gtk-4.1 libnotify
-# あると良い: wl-clipboard xdg-user-dirs xdg-desktop-portal-gtk gst-plugin-pipewire
+# 必須: GStreamer プラグイン（無いと Web プロセスが異常終了する。下記トラブルシューティング参照）
+sudo pacman -S --needed gst-plugins-base gst-plugins-good gst-plugins-bad
+# あると良い: wl-clipboard xdg-user-dirs xdg-desktop-portal-gtk gst-plugin-pipewire github-cli
 ```
 
 ビルドは不要。リポジトリの `omarchy/` から直接起動できる。
@@ -127,6 +131,60 @@ bind = SUPER, M, exec, multimuse                        # 例: Super+M で起動
 
 **パスキー / WebAuthn は使えない**（プラットフォーム認証器がないため）。パスワード・
 メールコード・OAuth でログインすること。
+
+## トラブルシューティング
+
+### 入力が効かない・Web プロセスが異常終了する（クラッシュループ）
+
+**症状**: ログイン画面は描画されるが入力が効かず、起動ログに WebKitWebProcess の
+SIGABRT が約 3 秒周期で並ぶ。
+
+**原因**: `gst-plugins-good` が未導入で GStreamer の `autoaudiosink` /
+`autovideosink` が無いと、WebKitGTK のメディアシンク生成が NULL になり
+Web プロセスが abort する。ウィンドウ側は即再読込するため無限ループになる。
+
+**対処**:
+
+```bash
+sudo pacman -S --needed gst-plugins-good gst-plugins-base gst-plugins-bad
+```
+
+**縮退動作**: アプリは起動時に GStreamer レジストリを確認し（プロセス内で 1 回だけ）、
+必須要素が無ければメディア（音声・動画・WebRTC）を無効化（enable-media=False）して
+起動する。該当ペインのステータスに理由が表示され、通知は 1 回だけ出る。
+実測ではメディア無効化でクラッシュは 0 になる。プラグイン導入後の再起動で
+自動的に有効化される。`install-local.sh` も同一要素の欠落を警告する（インストールは成功）。
+
+### Web プロセスの異常終了が繰り返される
+
+再読込は 1 → 2 → 4 → 8 → … 秒（上限 30 秒）のバックオフつきで遅延実行され、
+60 秒窓内に 5 回を超えると自動再読込を停止する（ステータス表示 + 通知 1 回）。
+ラベルバーの再読込ボタンや Ctrl+R の**手動**再読込はカウンタをリセットし、
+待機中の自動再読込を取り消す。ポップアップも同じポリシーで動く。
+
+## 異常レポートの自動送信
+
+異常（Web プロセス終了・未捕捉例外・クラッシュループ上限到達）を検知すると、
+アプリが自動で GitHub Issue（`takezou621/multi-muse`）を作成して開発者へ届ける。
+**ユーザーに報告作業は求めない。** `gh` CLI（`github-cli` パッケージ）で
+`gh auth login` 済みのときだけ送信し、gh 不在・未認証・送信失敗のときは
+ローカル保存のみにフォールバックする（アプリは落ちない・無限リトライしない・
+タイムアウト 15 秒）。未捕捉例外時だけはプロセス終了前の**同期送信**
+（上限 15 秒）になる。トークンをアプリに埋め込むことはない。
+
+- 保存先: `$XDG_STATE_HOME/multimuse/crash-reports/`（.md と .json のペア、
+  直近 20 件を保持、ディレクトリ 0700・ファイル 0600）。
+  設定 ☰ →「異常レポート一覧…」で閲覧・最新のコピーができる。
+- 送信される内容: 発生日時・アプリバージョン・OS・WebKitGTK の版・ペイン番号・
+  終了理由コード・URL は**ホスト名のみ**・再読込回数・メディア無効化理由（あれば）・
+  例外時はスタックトレース（例外メッセージは含めず、URL・Bearer/token/cookie/
+  password 系の値・ユーザー名・ホームパスはマスク/置換、長さ上限あり）。
+  会話内容・Cookie・トークン・ユーザー名・ホームディレクトリの絶対パスは含めない。
+- 送信抑制: 同一異常（種別 + ペイン）は 10 分以内に再送しない。最終送信時刻は
+  crash-reports/ 配下の状態ファイルに永続化する（起動直後クラッシュの連投も防ぐ）。
+- 無効化: 環境変数 `MULTIMUSE_CRASH_REPORT=off` で**送信も保存もしない**。
+- 検証用: `MULTIMUSE_GH_BIN=/path/to/mock-gh` で gh の場所を差し替えられる
+  （実 Issue を作らずに送信経路を試せる）。
 
 ## 機能（macOS 版との対応）
 
@@ -303,6 +361,7 @@ omarchy/
     core/                       gi 非依存の純粋ロジック（単体テスト対象）
       state.py link_policy.py download_naming.py send_result.py
       extract.py nudge.py tasks.py relay.py quorum.py history.py presets.py
+      media_guard.py crash_policy.py crash_report.py
     js/                         生成物（probe/inject/confirm_cleared/extract + fixtures + MANIFEST）
     web/                        WebKitGTK 層
       session.py                ペイン別 DataManager/Context/Cookie 永続化（生成はここだけ）
@@ -312,6 +371,7 @@ omarchy/
       popups.py                 related_view ポップアップ・OAuth 自動クローズ・外部リンク
       downloads.py              ユニーク命名・履歴・通知
     coordinator.py              1 秒 tick・一斉送信・ナッジ・リレー・タスクの統括
+    crash_reports.py            異常レポートの保存・送信（gh CLI・抑制・除外）
     stores.py                   presets/settings/history 永続化（原子的書込）
     notify.py                   notify-send 非ブロッキング
     ui/                         GTK3 画面（window/labelbar/broadcast_bar/dialogs）

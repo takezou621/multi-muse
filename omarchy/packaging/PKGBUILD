@@ -6,13 +6,15 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="muse.ai を 4 アカウント同時に使うための 2x2 ペインブラウザ（ローカル完結の連携機能つき・Omarchy/Linux 版）"
 arch=(any)
-url="https://example.invalid/multi-muse"
+url="https://github.com/takezou621/multi-muse"
 license=('MIT')
-depends=(python python-gobject gtk3 webkit2gtk-4.1 libnotify)
+depends=(python python-gobject gtk3 webkit2gtk-4.1 libnotify
+         gst-plugins-base gst-plugins-good gst-plugins-bad)
 optdepends=('wl-clipboard: Wayland クリップボードフォールバック'
             'xdg-user-dirs: XDG DOWNLOAD の解決'
             'xdg-desktop-portal-gtk: ファイル選択ダイアログのポータル化'
-            'gst-plugin-pipewire: マイク・カメラ（Web Speech API は未検証）')
+            'gst-plugin-pipewire: マイク・カメラ（Web Speech API は未検証）'
+            'github-cli: 異常レポートの GitHub Issue 自動作成（未導入ならローカル保存のみ）')
 source=()
 sha256sums=()
 

@@ -75,13 +75,13 @@ final class AppState {
     func reloadFocused() { focusedPane.reload() }
     func homeFocused() { focusedPane.goHome() }
 
-    /// keyWindow がポップアップならそれを再読み込みする。
+    /// keyWindow がポップアップならそれを再読み込みする（手動再読込として扱う）。
     @discardableResult
     func reloadPopupIfKey() -> Bool {
         guard let key = NSApp.keyWindow else { return false }
         for p in panes {
             if let popup = p.popups.first(where: { $0.window === key }) {
-                popup.webView.reload()
+                p.reloadPopup(popup)
                 return true
             }
         }

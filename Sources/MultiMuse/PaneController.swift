@@ -56,6 +56,13 @@ final class PaneController: NSObject {
     @ObservationIgnored private(set) var snapshotted = false
     @ObservationIgnored var lastDownloadURL: URL?
 
+    // Web コンテンツプロセス異常終了の再読込ポリシー（即 reload のクラッシュループ防止）
+    @ObservationIgnored var crashPolicy = CrashReloadPolicy()
+    @ObservationIgnored var crashLoopStopped = false
+    @ObservationIgnored var pendingCrashReload: DispatchWorkItem?
+    /// 現行の遅延再読込を識別するトークン（WorkItem 自己参照の循環を避ける）
+    @ObservationIgnored var pendingCrashReloadToken: UUID?
+
     init(config: PaneConfig) {
         self.config = config
         let webView = PaneWebView(frame: .zero, configuration: WebViewFactory.makeConfiguration(for: config))
@@ -88,9 +95,118 @@ final class PaneController: NSObject {
 
     // MARK: - Navigation
 
+    /// 手動再読込（ラベルバー・メニュー・⌘R・OAuth 完了後など）。
+    /// クラッシュポリシーをリセットし、待機中の自動再読込を取り消す。
     func reload() {
+        cancelPendingCrashReload()
+        crashPolicy.reset()
+        crashLoopStopped = false
         webView.reload()
         touch()
+    }
+
+    /// Web コンテンツプロセス終了への自動対処。即 reload せず、バックオフつきで
+    /// 遅延再読込する（手動 reload とは区別し、ポリシーはリセットしない）。
+    /// 60 秒窓内に 5 回を超えると自動再読込を停止し、ステータス + 通知 + 集約レポート。
+    /// 停止済み（親ペイン・ポップアップ）では何もしない。
+    func handleWebProcessTerminated(popup: PopupWindowController?) {
+        let isPopup = popup != nil
+        if isPopup ? popup!.crashLoopStopped : crashLoopStopped {
+            return   // 停止済みでは二重に報告しない
+        }
+        let target = popup?.webView ?? webView
+        let now = ProcessInfo.processInfo.systemUptime   // 単調時計（時刻巻き戻りに強い）
+        let decision = isPopup
+            ? popup!.crashPolicy.record(now: now)
+            : crashPolicy.record(now: now)
+        CrashReporter.shared.reportWebProcessTerminated(
+            pane: config.id.rawValue, reason: "terminated",
+            url: target.url?.absoluteString, restarts: decision.total)
+
+        if decision.action == .stop {
+            // 停止したはずなのに待機中タイマーが発火して自動再読込しないよう、
+            // 必ず既存の WorkItem を取り消す
+            if isPopup {
+                popup!.cancelPendingCrashReload()
+            } else {
+                cancelPendingCrashReload()
+            }
+            let message = isPopup
+                ? "ポップアップの Web プロセスの異常終了が繰り返されるため自動再読込を停止しました"
+                    + "（60 秒窓内 \(decision.windowCount) 回 / 累計 \(decision.total) 回）。"
+                    + "このポップアップを閉じて開き直すと復旧できます。"
+                : "Web プロセスの異常終了が繰り返されるため自動再読込を停止しました"
+                    + "（60 秒窓内 \(decision.windowCount) 回 / 累計 \(decision.total) 回）。"
+                    + "再読み込みボタンで復旧できます。"
+            statusMessage = message
+            CrashReporter.shared.notify("multi-muse 異常レポート", message)
+            CrashReporter.shared.reportCrashLoopStopped(
+                pane: config.id.rawValue, url: target.url?.absoluteString,
+                restarts: decision.total)
+            if isPopup {
+                popup!.crashLoopStopped = true
+            } else {
+                crashLoopStopped = true
+            }
+            return
+        }
+        // 新しくスケジュールする前に既存の WorkItem を必ずキャンセルする
+        // （待機中に再度終了すると古い WorkItem が生き残り二重リロードするため）
+        if isPopup {
+            popup!.cancelPendingCrashReload()
+        } else {
+            cancelPendingCrashReload()
+            // Omarchy 版と同じ待機中表示（ポップアップにはステータスバーがない）
+            statusMessage = "Web プロセスが異常終了（累計 \(decision.total) 回）。"
+                + "\(Int(decision.delay)) 秒後に自動で再読み込みします"
+        }
+        let targetIsPopup = isPopup
+        // WorkItem 自身をクロージャ内で強参照すると work → closure → work の循環で
+        // リークする（DispatchWorkItem は実行後・キャンセル後もクロージャを保持する）。
+        // そのため WorkItem はキャプチャせず、トークン比較で「自分がまだ現行の
+        // 遅延再読込か」を判定する。
+        let token = UUID()
+        let work = DispatchWorkItem { [weak self, weak popup] in
+            guard let self else { return }
+            if targetIsPopup {
+                // ポップアップ用の WorkItem が親ペインへフォールバックしない
+                // （ポップアップ解放後の誤リロード防止）
+                guard let popup, popup.pendingCrashReloadToken == token else { return }
+                popup.pendingCrashReload = nil
+                popup.pendingCrashReloadToken = nil
+                popup.webView.reload()
+                self.statusMessage = "Web プロセス終了後に自動で再読み込みしました"
+            } else {
+                guard self.pendingCrashReloadToken == token else { return }
+                self.pendingCrashReload = nil
+                self.pendingCrashReloadToken = nil
+                self.webView.reload()
+                self.statusMessage = "Web プロセス終了後に自動で再読み込みしました"
+            }
+        }
+        if isPopup {
+            popup!.pendingCrashReload = work
+            popup!.pendingCrashReloadToken = token
+        } else {
+            pendingCrashReload = work
+            pendingCrashReloadToken = token
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + decision.delay, execute: work)
+    }
+
+    func cancelPendingCrashReload() {
+        pendingCrashReload?.cancel()
+        pendingCrashReload = nil
+        pendingCrashReloadToken = nil
+    }
+
+    /// ポップアップの手動再読込（⌘R の keyWindow 相当）。
+    /// ポリシーをリセットし、待機中の自動再読込を取り消す。
+    func reloadPopup(_ popup: PopupWindowController) {
+        popup.cancelPendingCrashReload()
+        popup.crashPolicy.reset()
+        popup.crashLoopStopped = false
+        popup.webView.reload()
     }
 
     func goHome() {
@@ -98,6 +214,11 @@ final class PaneController: NSObject {
     }
 
     func load(_ url: URL) {
+        // 手動ナビゲーション扱い: 待機中の自動再読込を取り消し、クラッシュポリシーと
+        // 停止状態をリセットする（ホームへ戻った数秒後に自動再読込が割り込まないように）
+        cancelPendingCrashReload()
+        crashPolicy.reset()
+        crashLoopStopped = false
         webView.load(URLRequest(url: url))
         touch()
     }

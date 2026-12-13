@@ -47,6 +47,11 @@ class AppPaths:
     def history_file(self) -> Path:
         return self.state / "history.jsonl"
 
+    @property
+    def crash_reports_dir(self) -> Path:
+        """異常レポートの保存先（state 配下。0700・中身は 0600）。"""
+        return self.state / "crash-reports"
+
 
 def _xdg(name: str, default: str) -> Path:
     value = os.environ.get(name)
@@ -105,8 +110,19 @@ def resolve_paths() -> AppPaths:
 
 
 def ensure_dirs(paths: AppPaths) -> None:
-    for d in (paths.data, paths.cache, paths.config, paths.state):
-        d.mkdir(parents=True, exist_ok=True)
+    dirs = [paths.data, paths.cache, paths.config, paths.state]
+    from .crash_reports import disabled_by_env
+    if not disabled_by_env():
+        # 異常レポート無効化時は crash-reports ディレクトリも作らない
+        # （ドキュメントの「送信も保存もしない」と完全一致させる）
+        dirs.append(paths.crash_reports_dir)
+    for d in dirs:
+        if d.is_symlink():
+            # シンボリックリンクされたディレクトリは触らない（リンク先を 0700 に
+            # chmod したりリンク先を読み書きしない。実書込側
+            # （crash_reports._persist など）でも symlink なら拒否する）
+            continue
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             d.chmod(0o700)
         except OSError:

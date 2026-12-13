@@ -122,6 +122,11 @@ def build_app(loop, paths, *, test_mode: bool, offscreen: bool = False):
 
 
 def run_gui(loop, paths, test_mode: bool) -> int:
+    # 未捕捉例外（メイン + スレッド）を異常レポートへ。既存ハンドラは温存して連鎖。
+    from . import __version__
+    from .crash_reports import default_manager, install_excepthooks
+    install_excepthooks(default_manager(paths.crash_reports_dir, __version__))
+
     app, holder, _stores = build_app(loop, paths, test_mode=test_mode)
 
     def on_sigterm(_signum, _frame) -> None:
@@ -230,6 +235,13 @@ def main(argv: list[str] | None = None) -> int:
 
     test_mode = bool(args.selftest_isolation or args.selftest_js or args.selftest_delivery
                      or args.smoke_seconds is not None or args.snapshot)
+    if test_mode:
+        # テスト実行では既定で異常レポート送信を無効化する（実 Issue の誤送信防止）。
+        # 送信経路を検証するときは MULTIMUSE_GH_BIN を設定するか、
+        # MULTIMUSE_CRASH_REPORT で明示的に有効化する。
+        if ("MULTIMUSE_CRASH_REPORT" not in os.environ
+                and not os.environ.get("MULTIMUSE_GH_BIN")):
+            os.environ["MULTIMUSE_CRASH_REPORT"] = "off"
     from .paths import ensure_dirs, guard_output_path, guard_test_paths, resolve_paths
     paths = resolve_paths()
     if test_mode:
