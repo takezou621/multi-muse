@@ -233,7 +233,11 @@ class _FakeNotifier:
 class _FakePane:
     """Coordinator が触る属性だけを持つ PaneController の代役。"""
 
-    def __init__(self, config, signal_plan=None, inject_result=None, probe_result=None):
+    # 既定値の「未指定」と、テストが意図して渡す None（観測不能）を区別する
+    _UNSET = object()
+
+    def __init__(self, config, signal_plan=None, inject_result=None,
+                 probe_result=_UNSET):
         from multimuse.core.nudge import NudgeConfig, NudgeScheduler
         self.config = config
         self.state = PaneState.UNKNOWN
@@ -252,6 +256,14 @@ class _FakePane:
         self.applied_probe_seq = 0
         self.signal_plan = list(signal_plan or [])   # [(delay, ProbeSignals)]
         self.inject_result = inject_result
+        # probe_delivery の既定は「入力欄あり・空」の正常観測。None のままだと
+        # delivery は PROBE_FAILED で待ち続け注入に進まない（EVO の gi あり環境で
+        # coordinator 系テストが落ちていた）。観測不能を試すテストは明示的に
+        # probe_result=None を渡す（未指定と区別されるため既定値は握り潰さない）。
+        if probe_result is self._UNSET:
+            from multimuse.core.delivery import DeliveryProbeResult
+            probe_result = DeliveryProbeResult(ok=True, input_present=True,
+                                               input_empty=True)
         self.probe_result = probe_result             # probe_delivery が返す結果
         self.resubmit_result = None                  # resubmit が返す結果
         self.inject_calls: list[tuple[str, bool]] = []
@@ -681,8 +693,10 @@ class CoordinatorTests(_TmpCase):
         from multimuse.core.send_result import SendResult
         source = _FakePane(PANE_CONFIGS[1])
         source.extraction = ExtractionResult(ok=True, text="転送する応答")
+        # 先行 delivery の状態プローブと relay の事前確認の両方が消費するため
+        # IDLE を複数用意する（1 件だけだと事前確認が probe 失敗で見送りになる）
         destination = _FakePane(PANE_CONFIGS[0],
-                                signal_plan=[(0, IDLE_SIGNALS)],
+                                signal_plan=[(0, IDLE_SIGNALS)] * 4,
                                 inject_result=SendResult(ok=True, send_method="button"))
         destination.probe_result = None   # 先の delivery を注入なしで実行中のまま保つ
         coordinator = self.make([destination, source])

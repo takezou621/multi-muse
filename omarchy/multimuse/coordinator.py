@@ -78,10 +78,18 @@ class Coordinator:
         self._tick_errors = 0
         self._background: set[asyncio.Task] = set()
         self._is_processing_tasks = False
+
         # 一斉送信バッチ（全ペインの delivery が終端した時点でサマリ・履歴・退避を更新する）
         self._delivery_batches: dict[str, dict] = {}
         # relay の delivery が未達になったとき履歴に note を残すための文脈
         self._relay_delivery_context: dict[str, tuple[PaneID, PaneID, bool]] = {}
+
+    def _pane_by_id(self, pid: PaneID) -> PaneController:
+        """PaneID でペインを引く（リストの並び・件数に依存しない）。"""
+        for pane in self.panes:
+            if pane.config.id == pid:
+                return pane
+        raise KeyError(f"ペインが見つかりません: {pid}")
 
     # ---- 起動 ----
 
@@ -289,7 +297,7 @@ class Coordinator:
             # 前回の回答で完了させてしまう。
             baselines: dict[PaneID, Optional[str]] = {}
             for pid in targets:
-                extraction = await self.panes[pid.index].extract_latest_response()
+                extraction = await self._pane_by_id(pid).extract_latest_response()
                 baselines[pid] = core_tasks.baseline_from_extraction(
                     extraction.ok, extraction.text, extraction.reason)
             record = self.tasks.begin(text, targets)
@@ -315,7 +323,7 @@ class Coordinator:
             "finish_snapshots": {},
         }
         for pid in targets:
-            pane = self.panes[pid.index]
+            pane = self._pane_by_id(pid)
             self.deliveries.start(pane, text,
                                   DeliveryOrigin.TASK if record is not None else DeliveryOrigin.BROADCAST,
                                   require_empty_input=False, batch_id=batch_id)
@@ -324,7 +332,7 @@ class Coordinator:
 
     def _on_delivery_first_injection(self, pid: PaneID, result: SendResult) -> None:
         """delivery の最初の注入結果の反映（送信結果とバッチの下書きクリア判定）。"""
-        pane = self.panes[pid.index]
+        pane = self._pane_by_id(pid)
         if result.ok:
             pane.status_message = f"送信しました（{result.method_label}）・到達確認中"
         else:
@@ -349,7 +357,7 @@ class Coordinator:
     def _on_delivery_finished(self, pid: PaneID, snapshot: DeliverySnapshot) -> None:
         """delivery の終端（終端 1 件につき 1 回）。履歴・通知・タスク連携・バッチ集計。"""
         issue = snapshot.issue
-        pane = self.panes[pid.index]
+        pane = self._pane_by_id(pid)
         if snapshot.phase == DeliveryPhase.DELIVERED:
             outcome = "delivered"
             note = "表示・反応あり" if snapshot.appearance_verified else "反応のみ（表示未確認）"
@@ -513,8 +521,8 @@ class Coordinator:
                     generating: Optional[datetime] = None) -> None:
         if frm == to:
             return
-        source = self.panes[frm.index]
-        destination = self.panes[to.index]
+        source = self._pane_by_id(frm)
+        destination = self._pane_by_id(to)
         now = datetime.now()
 
         extraction = await source.extract_latest_response()
@@ -643,7 +651,7 @@ class Coordinator:
                 # baseline None = 送信前の抽出に失敗して比較できない（"" は「前の回答なし」）
                 if entry.status != PaneTaskStatus.PENDING or entry.baseline is None:
                     continue
-                pane = self.panes[entry.pane.index]
+                pane = self._pane_by_id(entry.pane)
                 # 完了判定の「送信以降」は delivery が実際に送信した時刻
                 # （entry.last_sent_at）を基準にする。delivery が待機で遅れている間に
                 # 前の回答を生んだ生成を record.sent_at 基準で数えると前の回答で誤完了

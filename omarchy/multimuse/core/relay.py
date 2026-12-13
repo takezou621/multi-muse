@@ -68,7 +68,7 @@ class RelayGuard:
         if auto and generating is not None:
             if self.deferral_generation.get(source) != generating:
                 self.deferral_generation[source] = generating
-                self.deferral_count[source] = 0
+                self.deferral_count.pop(source, None)
             if reason not in DEFERRAL_LIMIT_EXEMPT_REASONS:
                 self.deferral_count[source] = self.deferral_count.get(source, 0) + 1
                 if self.deferral_count.get(source, 0) > RELAY_MAX_DEFERRALS:

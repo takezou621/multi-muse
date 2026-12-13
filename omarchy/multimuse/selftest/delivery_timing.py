@@ -15,6 +15,7 @@ PASS|FAIL を出力する。
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 import traceback
